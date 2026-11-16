@@ -65,6 +65,59 @@ type Options struct {
 	Approver approval.Approver
 }
 
+// Code 是一次调用失败的机器可辨分类（落进 `session.ToolResult.Code`）。
+//
+// 为什么需要：PRD FR-D9 的验收是「错误注入后模型自纠成功率可观测」，而自纠
+// 成功率的分子分母都得按**失败类型**分组——靠 grep 文案会随措辞修订漂移。
+//
+// 值域是**闭集**：新增必须改本表 + 文档（docs/ARCHITECTURE.md §3.19）。
+// 空串 = 成功，或未分类的旧路径（append-only 兼容）。
+//
+// 定义放在本包（执行侧）而不是 `session`：`session` 只 import `llm`，
+// `execpath` 也不 import `session`——两边都不能当权威，只能由「造分类的那侧」
+// 定义、由 `session` 原样承载。
+type Code string
+
+const (
+	// CodeDeniedByGuard 是单调守卫拒绝（安全策略 / jail / policy）。
+	CodeDeniedByGuard Code = "denied-by-guard"
+	// CodeDeniedByHook 是 pre-execute 钩子做了拒绝决定（Deny）——钩子**工作
+	// 正常**，只是决定了不放行（与 CodeHookFailed 的区别）。
+	CodeDeniedByHook Code = "denied-by-hook"
+	// CodeApprovalRejected 是人工明确拒绝。
+	CodeApprovalRejected Code = "approval-rejected"
+	// CodeApprovalCancelled 是审批请求被撤回（对位 DSH 的 APPROVAL_CANCELLED）。
+	CodeApprovalCancelled Code = "approval-cancelled"
+	// CodeApprovalUnavailable 是「要人工确认但没人能确认」：未装配审批通道、
+	// 审批服务出错、无人应答（fail-closed，对位 DSH 的 APPROVAL_UNAVAILABLE）。
+	CodeApprovalUnavailable Code = "approval-unavailable"
+	// CodePayloadFrozen 是钩子试图改写调用载荷（载荷冻结契约）。
+	CodePayloadFrozen Code = "payload-frozen"
+	// CodeTerminated 是扩展点请求终止本轮（本次调用被终止，或本轮已终止后
+	// 被跳过的同批调用）。
+	CodeTerminated Code = "terminated"
+	// CodeCancelled 是调用在派发前就发现上下文已结束（未执行）。
+	CodeCancelled Code = "cancelled"
+	// CodeToolNotFound 是工具未注册（模型幻觉工具名；`tool.ErrUnknownTool`）。
+	CodeToolNotFound Code = "tool-not-found"
+	// CodeInvalidArgs 是参数解不成工具声明的类型（`tool.ErrInvalidArgs`）。
+	CodeInvalidArgs Code = "invalid-args"
+	// CodeToolError 是工具自身执行报错（其余工具侧错误）。
+	CodeToolError Code = "tool-error"
+	// CodeRegistryMissing 是未装配工具注册表（驱动层装配缺口）。
+	CodeRegistryMissing Code = "registry-missing"
+	// CodeHookFailed 是钩子链本身失败（报错 / 返回空载荷），不是拒绝决定。
+	CodeHookFailed Code = "hook-failed"
+	// CodePostExecuteBlocked 是 post-execute 钩子把成功改判为失败
+	// （「错误只可加重不可减轻」的加重侧）。
+	CodePostExecuteBlocked Code = "post-execute-blocked"
+	// CodeTruncatedOutput 是模型输出触顶导致调用参数不可信、未执行。
+	//
+	// 本包不产出它（截断判定在驱动层，本包看不到 finish_reason）——
+	// 列在表里是为了值域完整：消费方只需要认这一张表。
+	CodeTruncatedOutput Code = "truncated-output"
+)
+
 // Outcome 是一次工具调用的执行结果。
 type Outcome struct {
 	// Call 是这次调用对应的原始请求（含 CallID 与模型给定的参数）。
@@ -74,6 +127,11 @@ type Outcome struct {
 	// IsError 标记显式失败（工具报错、参数非法、工具未注册、被守卫/钩子拒绝）。
 	// 协议消息无此语义，它是日志审计与模型自纠正的依据。
 	IsError bool
+	// Code 是失败的机器可辨分类（空 = 成功，或本包未分类的路径）。
+	//
+	// **不进模型投影**：模型读的是 Content（自然语言），Code 只进事件日志
+	// 供统计与审计（PRD FR-D9 验收）。写进 Content 只会多占上下文。
+	Code Code
 	// Terminate 标记本次调用请求终止本轮（pre-execute 的「终止」决策）。
 	// 同批后续调用会被跳过；驱动如何收尾由驱动层决定。
 	Terminate bool
@@ -85,6 +143,7 @@ type plan struct {
 	pending bool  // 需要执行
 	raw     any   // 工具原始返回值
 	err     error // 失败原因（被拒 / 工具报错 / 契约违约）
+	code    Code  // err 的分类（err 为 nil 时忽略）
 	term    bool  // 请求终止本轮
 }
 
@@ -99,6 +158,9 @@ type plan struct {
 //   - 扩展点拒绝 / 请求确认（无审批通道）/ 终止：以 IsError 回填；
 //   - 载荷冻结违约（钩子试图改写调用）：以 IsError 回填；
 //   - 工具报错（未注册工具名、参数非法、执行失败）：以 IsError 回填。
+//
+// 每条失败同时带 `Code`（闭集，见常量表）：文本给模型自纠，分类给统计与
+// 审计——两者不互相替代（文本会改，分类不会；分类说不出细节）。
 //
 // 都是「本次调用失败」而非「系统故障」，回填给模型让它自我纠正；中断整条
 // turn 的只有驱动侧的落盘失败与决策失败。裁决逐条独立：拒绝一条不影响同批
@@ -127,6 +189,7 @@ func preflight(ctx context.Context, reg *tool.Registry, calls []llm.ToolCall, op
 			// 上一个调用请求终止本轮：本次调用跳过（记合成失败结果，
 			// 保证 tool/call 与 tool/result 仍然配对）。
 			p.err = errors.New("本轮已终止（扩展点请求），本次调用未执行")
+			p.code = CodeTerminated
 			continue
 		}
 
@@ -137,6 +200,7 @@ func preflight(ctx context.Context, reg *tool.Registry, calls []llm.ToolCall, op
 			Turn:     opts.Turn,
 		}); err != nil {
 			p.err = fmt.Errorf("工具调用被安全策略拒绝: %w", err)
+			p.code = CodeDeniedByGuard
 			continue
 		}
 
@@ -148,26 +212,31 @@ func preflight(ctx context.Context, reg *tool.Registry, calls []llm.ToolCall, op
 		})
 		if err != nil {
 			p.err = fmt.Errorf("工具调用被扩展点拒绝: %w", err)
+			p.code = CodeHookFailed
 			continue
 		}
 		if ev == nil {
 			p.err = errors.New("扩展点返回了空载荷，调用已拒绝")
+			p.code = CodeHookFailed
 			continue
 		}
 		// 载荷冻结：钩子改写工具名 / 参数 / CallID 即违约——拒绝执行并说明原因。
 		if ev.ToolCall.Name != call.Name || ev.ToolCall.Args != call.Args || ev.ToolCall.ID != call.ID {
 			p.err = errors.New("扩展点试图改写工具调用载荷（载荷冻结契约，调用已拒绝）")
+			p.code = CodePayloadFrozen
 			continue
 		}
 		switch ev.Decision.Kind {
 		case hook.DecisionDeny:
 			p.err = fmt.Errorf("工具调用被扩展点拒绝: %s", reasonOf(ev.Decision))
+			p.code = CodeDeniedByHook
 		case hook.DecisionAsk:
 			// 需要人工确认：问审批通道（S5g）。没有审批通道时 fail-closed
 			// （对齐 DSH：未装配 ApprovalService 时 ask 降级为 deny；NFR-1
 			// 「审批未配置即拒绝」）。
 			if opts.Approver == nil {
 				p.err = fmt.Errorf("工具调用需要人工确认，但未装配审批通道（fail-closed）: %s", reasonOf(ev.Decision))
+				p.code = CodeApprovalUnavailable
 				continue
 			}
 			out, aerr := opts.Approver.Decide(ctx, approval.Request{
@@ -179,6 +248,7 @@ func preflight(ctx context.Context, reg *tool.Registry, calls []llm.ToolCall, op
 			switch {
 			case aerr != nil:
 				p.err = fmt.Errorf("人工确认失败（fail-closed）: %v: %s", aerr, reasonOf(ev.Decision))
+				p.code = CodeApprovalUnavailable
 			case out == approval.Approved:
 				// 批准只对**本次调用**生效（DSH 的 allowed-once）：放行，照常执行。
 				p.pending = true
@@ -192,13 +262,17 @@ func preflight(ctx context.Context, reg *tool.Registry, calls []llm.ToolCall, op
 				// 合法的重试只有一条路：征得同意后**原样**重新发起（会再次弹
 				// 审批，批准不缓存）。
 				p.err = fmt.Errorf("用户已拒绝此操作，该操作保持拒绝状态。请停下，向用户说明情况；不要尝试用其他命令或方式达成同一目的。若确有必要，请先向用户说明并获得同意，然后原样重新发起这次调用（会再次请求批准）。拒绝时给出的理由：%s", reasonOf(ev.Decision))
+				p.code = CodeApprovalRejected
 			case out == approval.Cancelled:
 				p.err = fmt.Errorf("人工确认被撤回: %s", reasonOf(ev.Decision))
+				p.code = CodeApprovalCancelled
 			default:
 				p.err = fmt.Errorf("人工确认无人应答（fail-closed）: %s", reasonOf(ev.Decision))
+				p.code = CodeApprovalUnavailable
 			}
 		case hook.DecisionCancel:
 			p.err = fmt.Errorf("工具调用被终止: %s", reasonOf(ev.Decision))
+			p.code = CodeTerminated
 			p.term = true
 			terminated = true
 		default:
@@ -255,6 +329,7 @@ func runGroup(ctx context.Context, reg *tool.Registry, plans []*plan, group []in
 		if ctx.Err() != nil {
 			// 未派发：记合成失败结果，保证 tool/call 与 tool/result 配对不破。
 			plans[idx].err = errors.New("调用在派发前被取消（上下文已结束）")
+			plans[idx].code = CodeCancelled
 			continue
 		}
 		wg.Add(1)
@@ -275,6 +350,7 @@ func runGroup(ctx context.Context, reg *tool.Registry, plans []*plan, group []in
 func runOne(ctx context.Context, reg *tool.Registry, p *plan, opts Options) {
 	if reg == nil {
 		p.err = errors.New("工具注册表未装配")
+		p.code = CodeRegistryMissing
 		return
 	}
 	dispatchCall := func(ctx context.Context, ev *hook.HookEvent) (*hook.HookEvent, error) {
@@ -290,18 +366,38 @@ func runOne(ctx context.Context, reg *tool.Registry, p *plan, opts Options) {
 	}, dispatchCall)
 	if err != nil {
 		p.err = fmt.Errorf("工具执行被扩展点中断: %w", err)
+		p.code = CodeHookFailed
 		return
 	}
 	if ev == nil {
 		p.err = errors.New("扩展点返回了空载荷，调用已拒绝")
+		p.code = CodeHookFailed
 		return
 	}
 	if ev.ToolCall.Name != p.call.Name || ev.ToolCall.Args != p.call.Args || ev.ToolCall.ID != p.call.ID {
 		p.err = errors.New("扩展点试图改写工具调用载荷（载荷冻结契约，调用已拒绝）")
+		p.code = CodePayloadFrozen
 		return
 	}
 	p.raw = ev.Result
 	p.err = ev.Err
+	p.code = classifyToolError(ev.Err)
+}
+
+// classifyToolError 把工具侧错误归到闭集的一类上（nil = 成功，空串 code）。
+//
+// 分类靠 `tool` 包的哨兵而不是字符串：措辞会改，哨兵不会。
+func classifyToolError(err error) Code {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, tool.ErrUnknownTool):
+		return CodeToolNotFound
+	case errors.Is(err, tool.ErrInvalidArgs):
+		return CodeInvalidArgs
+	default:
+		return CodeToolError
+	}
 }
 
 // finalize 是阶段③：按模型序回填（串行）。
@@ -314,7 +410,7 @@ func finalize(ctx context.Context, plans []*plan, opts Options) []Outcome {
 		oc := Outcome{Call: p.call, Terminate: p.term}
 		switch {
 		case p.err != nil:
-			oc.Content, oc.IsError = p.err.Error(), true
+			oc.Content, oc.IsError, oc.Code = p.err.Error(), true, p.code
 		default:
 			b, merr := json.Marshal(p.raw)
 			if merr != nil {
@@ -340,7 +436,7 @@ func finalize(ctx context.Context, plans []*plan, opts Options) []Outcome {
 			}
 			if !oc.IsError && out.Err != nil {
 				// 加重错误：成功 → 失败
-				oc.Content, oc.IsError = out.Err.Error(), true
+				oc.Content, oc.IsError, oc.Code = out.Err.Error(), true, CodePostExecuteBlocked
 			}
 		}
 		outcomes[i] = oc

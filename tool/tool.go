@@ -9,12 +9,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync"
 
 	"github.com/puras/mos/llm"
+)
+
+// 两个可分类的失败哨兵（FR-D9 / S10.1-B）：执行通道靠它们把「模型幻觉出
+// 工具名」「参数根本解不开」「工具自己报错」分三类。
+//
+// 为什么要哨兵而不是字符串：分类要落进日志做统计（`tool/result.code`），
+// 用文案匹配会在改写措辞时静默失效。契约：这两个哨兵只用 `%w` 包装，
+// 不得吃掉原因；调用方用 `errors.Is` 分辨。
+var (
+	// ErrUnknownTool 表示调用的工具未注册（模型幻觉或历史遗留的工具名）。
+	ErrUnknownTool = errors.New("tool: 未知工具")
+	// ErrInvalidArgs 表示模型给的参数解不成工具声明的类型。
+	ErrInvalidArgs = errors.New("tool: 解析参数")
 )
 
 // Tool 是可被 LLM 调用的工具。
@@ -488,7 +502,7 @@ func (r *Registry) Activate(names []string) ([]string, error) {
 func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage) (any, error) {
 	t, ok := r.Get(name)
 	if !ok {
-		return nil, fmt.Errorf("tool: 未知工具 %q", name)
+		return nil, fmt.Errorf("%w %q", ErrUnknownTool, name)
 	}
 	return t.Execute(ctx, normalizeArgs(args))
 }
@@ -501,7 +515,7 @@ func Parse[T any](args json.RawMessage) (T, error) {
 	}
 	args = normalizeArgs(args)
 	if err := json.Unmarshal(args, &out); err != nil {
-		return out, fmt.Errorf("tool: 解析参数: %w", err)
+		return out, fmt.Errorf("%w: %w", ErrInvalidArgs, err)
 	}
 	return out, nil
 }

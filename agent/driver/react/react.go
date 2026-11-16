@@ -7,11 +7,20 @@
 //
 // 不变量：assistant 的 ToolCalls 与随后的 tool/result 按 CallID 成对——投影出的
 // 对话对模型始终是合法历史（缺 tool 消息会触发服务商报错）；
-// 任何出错路径都以 turn/end{reason:error} 收尾，不留孤儿 turn。
+// 任何出错路径都以 turn/end 收尾，不留孤儿 turn。
+//
+// 收尾出口五个（reason 值域见 `session.Reason*`）：
+//
+//	completed  正常产出最终作答
+//	max-tokens 至少一步触到输出上限（sticky：后续正常完成也不得降级）
+//	terminated 扩展点请求终止本轮（显式决策，优先级高于 max-tokens）
+//	aborted    本轮被取消（ctx 取消 / 超时）；其余失败走 error
+//	error      其余失败（空回复、决策失败、压缩失败、落盘失败…）
 package react
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -47,14 +56,6 @@ var ErrMaxDecisionRounds = errors.New("react: 单轮决策次数超出上限（�
 // 看到模型确实说过什么；只是这一轮**以失败收尾**，不冒充完成。
 var ErrNoAnswer = errors.New("react: 模型没有给出最终答复")
 
-const (
-	// repeatRemindAt 与 repeatRemindEvery 控制连续相同调用的提醒节奏：
-	// 第 3 次起提醒，之后每 3 次再提一次（advisory，不 veto——DSH 的
-	// repeat-tool-reminder 同一哲学：空转靠提醒模型改变策略，不靠硬杀）。
-	repeatRemindAt    = 3
-	repeatRemindEvery = 3
-)
-
 // Driver 是 ReAct 循环驱动：无状态，可并发复用。
 type Driver struct{}
 
@@ -86,7 +87,10 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 		}
 	} else {
 		// 记录本轮输入（投影即由此带上 user 消息）
-		if _, err := sess.Append(session.Event{Kind: session.EventTurnStart, Turn: turn}); err != nil {
+		//
+		// Route 是本轮的路由决策（FR-D1）：装配层已决定派给谁，这里只负责
+		// 落库——决策进日志才可回放。nil = 未装路由器，事件与旧版逐字一致。
+		if _, err := sess.Append(session.Event{Kind: session.EventTurnStart, Turn: turn, Route: rt.Route}); err != nil {
 			return "", err
 		}
 		if _, err := sess.Append(session.Event{Kind: session.EventUser, Turn: turn, Text: input}); err != nil {
@@ -134,10 +138,20 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 	maxRounds := rt.MaxDecisionRounds // <=0 = 不限（压缩接管上下文增长）
 
 	// 连续相同调用检测（DoomLoopGuard 最小版，advisory）：同一
-	// (tool, args) 连续出现达阈值时，在该次 tool/result 末尾附加提醒，
-	// 让模型改变策略或向用户说明。不拦、不改——只提醒。
+	// (tool, 规整后的 args) 连续出现命中档位时，在该次 tool/result 末尾
+	// 附加提醒，让模型改变策略或向用户说明。不拦、不改——只提醒。
+	//
+	// 配置非法会在装配期被 `RunContext.RepeatReminder.Validate()` 拦下
+	// （驱动自身不重复校验：每轮重算一遍配置合法性是浪费）。
+	reminder := rt.RepeatReminder.Normalized()
 	var lastCallKey string
 	var repeats int
+
+	// hitMaxTokens 记录本轮**首次**触到输出上限的 finish_reason（空 = 没触顶）。
+	//
+	// sticky 语义：任一步触顶后，后续步骤正常完成也**不得**把本轮降级成
+	// completed——被切开的输出是事实，不是成功。
+	var hitMaxTokens string
 
 	for round := 0; maxRounds <= 0 || round < maxRounds; round++ {
 		// 声明清单每轮重取：工具集可能在上一批执行期间变了——
@@ -172,10 +186,28 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 			// 记 completed，宿主与用户都以为这一轮正常结束——实测 mos-web 的
 			// 83 个会话里有 12 轮如此，且日志里查不到任何错误。输出被截断
 			// （finish_reason=length）把正文切光时同样落在这里，一并拦下。
+			//
+			// **顺序钉死：先判空回复（error），再判触顶（max-tokens）**。反了
+			// 会把「只写了思维链就收手」掩盖成「被切开的完成」——空回复是更强的
+			// 失败信号。
 			if blankAnswer(action) {
 				return "", d.abort(ctx, sess, turn, noAnswerError(action))
 			}
-			if _, err := sess.Append(session.Event{Kind: session.EventTurnEnd, Turn: turn, Reason: "completed"}); err != nil {
+			if truncatedFinish(action.FinishReason) && hitMaxTokens == "" {
+				hitMaxTokens = action.FinishReason
+			}
+			if hitMaxTokens != "" {
+				// 正文照旧交付（PI/DSH 同款：max-tokens 不是错误，是可观测事实），
+				// 只是本轮不冒充 completed。
+				if _, err := sess.Append(session.Event{
+					Kind: session.EventTurnEnd, Turn: turn, Reason: session.ReasonMaxTokens,
+					Error: maxTokensDetail(hitMaxTokens, action.FinishReason),
+				}); err != nil {
+					return "", err
+				}
+				return action.Content, nil
+			}
+			if _, err := sess.Append(session.Event{Kind: session.EventTurnEnd, Turn: turn, Reason: session.ReasonCompleted}); err != nil {
 				return "", err
 			}
 			return action.Content, nil
@@ -196,6 +228,9 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 		// ErrStreamTruncated 拦下，这里是双保险）。fail-closed：不执行，逐条
 		// 回填错误结果（保持 assistant↔tool/result 配对合法），模型可重新发起。
 		if truncatedFinish(action.FinishReason) {
+			if hitMaxTokens == "" {
+				hitMaxTokens = action.FinishReason
+			}
 			for _, call := range action.ToolCalls {
 				if _, err := sess.Append(session.Event{
 					Kind: session.EventToolResult, Turn: turn,
@@ -203,6 +238,7 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 						CallID:  call.ID,
 						Content: fmt.Sprintf("模型输出被截断（finish_reason=%s），此工具调用的参数可能不完整，已拒绝执行。请重新发起该调用", action.FinishReason),
 						IsError: true,
+						Code:    string(execpath.CodeTruncatedOutput),
 					},
 				}); err != nil {
 					return "", err
@@ -217,20 +253,24 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 		terminated := false
 		for _, oc := range outcomes {
 			content := oc.Content
-			// 连续相同调用：计数并在阈值时附提醒（advisory）。
-			key := oc.Call.Name + "\x00" + oc.Call.Args
+			// 连续相同调用：计数并在命中档位时附提醒（advisory）。
+			//
+			// 比较用**规整后的参数**（键序无关）：模型把同一个调用的键换个顺序
+			// 写是常事，按原文比较会把「完全相同的调用」算成两个——提醒也就
+			// 永远不会触发。规整失败退回原文（宁可少提醒，不可误判）。
+			key := oc.Call.Name + "\x00" + canonicalizeArgs(oc.Call.Args)
 			if key == lastCallKey {
 				repeats++
 			} else {
 				lastCallKey = key
 				repeats = 1
 			}
-			if repeats >= repeatRemindAt && (repeats-repeatRemindAt)%repeatRemindEvery == 0 {
-				content += fmt.Sprintf("\n\n[提醒] 这已是连续第 %d 次发起完全相同的调用。若它一直失败或结果不符预期，请改变策略（换方法/先收集更多信息），或直接向用户说明现状。", repeats)
+			if level := reminder.LevelFor(repeats); level > 0 {
+				content += reminder.ReminderText(level, repeats, oc.Call.Name, oc.Call.Args)
 			}
 			if _, err := sess.Append(session.Event{
 				Kind: session.EventToolResult, Turn: turn,
-				ToolResult: &session.ToolResult{CallID: oc.Call.ID, Content: content, IsError: oc.IsError},
+				ToolResult: &session.ToolResult{CallID: oc.Call.ID, Content: content, IsError: oc.IsError, Code: string(oc.Code)},
 			}); err != nil {
 				return "", err
 			}
@@ -239,9 +279,12 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 			}
 		}
 		// 扩展点请求终止本轮：收尾并返回本轮内容（不再回到决策器）。
+		//
+		// 优先级：显式决策（terminated）高于被动触顶（max-tokens）——前者是
+		// 有人做了决定，后者是被上限切断；两者同时成立时先说「谁叫停了本轮」。
 		if terminated {
 			if _, err := sess.Append(session.Event{
-				Kind: session.EventTurnEnd, Turn: turn, Reason: "terminated",
+				Kind: session.EventTurnEnd, Turn: turn, Reason: session.ReasonTerminated,
 				Error: terminateDetail(outcomes),
 			}); err != nil {
 				return "", err
@@ -253,17 +296,42 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 	return "", d.abort(ctx, sess, turn, fmt.Errorf("%w: 已达 %d 次决策上限", ErrMaxDecisionRounds, maxRounds))
 }
 
-// abort 以 error 原因收尾本轮并返回原错误（落盘失败时原样返回，收尾已尽力）。
+// abort 以失败原因收尾本轮并返回原错误（落盘失败时原样返回，收尾已尽力）。
 //
-// 错误详情一并落进 turn/end：分类说"失败了"，详情说"为什么"——审计时能直接
-// 看出是模型不可用、证书过期还是守卫拦截，不必再去翻终端输出。
+// **分类分两种**：错误链里认得出「取消 / 超时」就是 aborted（外部叫停），
+// 其余是 error（这一轮自己走不下去了）。宿主据此选提示语——把用户点停止
+// 显示成「失败了」是不诚实的。取消原因仍写进详情。
+//
+// 详情一并落进 turn/end：分类说"为什么结束"，详情说"具体发生了什么"——
+// 审计时能直接看出是模型不可用、证书过期还是守卫拦截，不必再去翻终端输出。
 func (d *Driver) abort(ctx context.Context, sess *session.Session, turn int, cause error) error {
 	cause = explainCancel(ctx, cause)
+	reason := session.ReasonError
+	if isCancellation(cause) {
+		reason = session.ReasonAborted
+	}
 	_, _ = sess.Append(session.Event{
-		Kind: session.EventTurnEnd, Turn: turn, Reason: "error",
+		Kind: session.EventTurnEnd, Turn: turn, Reason: reason,
 		Error: session.ErrorDetail(cause),
 	})
 	return cause
+}
+
+// isCancellation 判断错误是不是「被取消 / 超时中止」：只有这两种才是外部叫停。
+func isCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// maxTokensDetail 拼「本轮为何按触顶收尾」的详情。
+//
+// 两种情形要分清：本步就被切开（stepFinish 是截断信号），与「本轮早些的
+// 步骤触过顶、本步虽正常完成也照样算截断」（sticky）。不写清的话，宿主看
+// 到最后一步 finish_reason=stop 会怀疑框架记错了。
+func maxTokensDetail(sticky, stepFinish string) string {
+	if truncatedFinish(stepFinish) {
+		return fmt.Sprintf("模型输出触到上限（finish_reason=%s）：正文照旧交付，但可能不完整", sticky)
+	}
+	return fmt.Sprintf("本轮较早的步骤已触到输出上限（finish_reason=%s）；本步虽正常完成，本轮仍按截断收尾（sticky）", sticky)
 }
 
 // explainCancel 在"这一轮是被取消的"时候，把取消原因接到错误前面。
@@ -277,7 +345,7 @@ func explainCancel(ctx context.Context, err error) error {
 	if err == nil {
 		return err
 	}
-	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+	if !isCancellation(err) {
 		return err
 	}
 	reason := driver.CancelCause(ctx)
@@ -339,6 +407,52 @@ func truncatedFinish(finish string) bool {
 		return true
 	}
 	return false
+}
+
+// canonicalizeArgs 把参数 JSON 归一化成「键序无关」的形式，供重复检测比较。
+//
+// 为什么要：模型把同一个调用的键换个顺序写是常事（`{"a":1,"b":2}` 与
+// `{"b":2,"a":1}` 是同一个调用），按原文比较会把完全相同的调用算成两个，
+// 提醒就永远不会触发。做法是对齐 DSH 的 `canonicalize`：解析 → 递归排序
+// 对象键 → 重编码。
+//
+// **失败退回原文**：解不开的参数（截断、非法 JSON）按原文比较——宁可少提醒
+// 一次，也不能把两个不同的调用误判成同一个。数字格式（`1` / `1.0`）不在
+// 归一范围内：那是另一种「近似相等」，判错会把不同的调用归为一个。
+func canonicalizeArgs(args string) string {
+	if args == "" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal([]byte(args), &v); err != nil {
+		return args
+	}
+	b, err := json.Marshal(sortJSON(v))
+	if err != nil {
+		return args
+	}
+	return string(b)
+}
+
+// sortJSON 递归重建 JSON 值：对象逐键递归（Go 编码 map 时保证键有序），
+// 数组逐元素处理，其余原样返回。
+func sortJSON(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[k] = sortJSON(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, val := range t {
+			out[i] = sortJSON(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // sessionAudit 把审批审计写进会话日志。

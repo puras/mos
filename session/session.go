@@ -9,8 +9,8 @@
 // 最小事件目录（预算制：新增一种事件前先删一种）：
 //
 //	turn/start  一轮开始
-//	turn/end    一轮结束（reason: completed / terminated / error / interrupted；
-//	            error/terminated 另带 Error 详情）
+//	turn/end    一轮结束（reason: completed / terminated / error / aborted /
+//	            max-tokens / interrupted；详情另带 Error）
 //	user        用户输入（投影为 user 消息）
 //	assistant   模型输出（文本 + 可选工具调用；投影为 assistant 消息）
 //	tool/call   工具调用留痕（含被守卫拦截的调用；不投影，仅审计）
@@ -77,6 +77,37 @@ const (
 	EventSkillToolMismatch EventKind = "skill/allowed-tools-mismatch"
 )
 
+// turn/end 的 reason 闭集（字面量即契约，见 docs/platform-contract.md）。
+//
+// 分类说「这一轮为什么结束」，详情（Event.Error）说「具体发生了什么」。
+// 新增值只增不改：旧日志里的字符串照读（append-only 兼容）。
+const (
+	// ReasonCompleted 是正常产出最终作答并收尾。
+	ReasonCompleted = "completed"
+	// ReasonTerminated 是扩展点请求终止本轮（pre-execute 的「终止」决策）。
+	//
+	// 注意范围：MoS 的「终止」是**本轮**级（同批后续调用全部跳过），不是
+	// 「只终止这一次调用」。
+	ReasonTerminated = "terminated"
+	// ReasonError 是出错收尾（决策失败、落盘失败、压缩失败、空回复…）。
+	ReasonError = "error"
+	// ReasonAborted 是本轮被取消（ctx 被取消 / 超时）。
+	//
+	// 与 ReasonError 的区别是「谁结束的」：aborted 是外部主动叫停（用户点
+	// 停止、宿主超时），error 是这一轮自己走不下去了。宿主据此选提示语
+	// （「已停止」而不是「失败了」）。取消原因仍记在 Event.Error 里。
+	ReasonAborted = "aborted"
+	// ReasonMaxTokens 是「至少一步触到了输出 token 上限」。
+	//
+	// **sticky 语义**：任一步触顶后，后续步骤正常完成也**不得**把本轮降级
+	// 成 completed——被切开的输出是事实，不是成功。分辨「哪一步触顶」看
+	// assistant 事件的 FinishReason。
+	ReasonMaxTokens = "max-tokens"
+	// ReasonInterrupted 是崩溃残留的事后补收尾（Restore 合成；驱动从不 live
+	// 发出）——那一轮仍是「被中断的」，悬空调用可能要续跑。
+	ReasonInterrupted = "interrupted"
+)
+
 // Approval 是审批事件载荷（approval/asked 与 approval/decided）。
 type Approval struct {
 	// ID 是审批请求标识（配对 asked 与 decided）。
@@ -120,6 +151,40 @@ type ToolResult struct {
 	CallID  string `json:"callId"`
 	Content string `json:"content"`
 	IsError bool   `json:"isError,omitempty"`
+	// Code 是失败的机器可辨分类（空 = 成功，或旧日志/未分类路径）。
+	//
+	// 值域权威定义在**执行侧**（`agent/execpath.Code*`），本包只承载不定义
+	// ——session 只 import llm，不能反向依赖执行通道。代价是两处可能漂移，
+	// 收益是分层不破。
+	//
+	// **不进模型投影**：投影只用 CallID / Content / IsError。分类是给统计与
+	// 审计的（PRD FR-D9 验收要「自纠成功率可观测」），不是给模型读的——
+	// 写进 content 只会污染上下文。
+	Code string `json:"code,omitempty"`
+}
+
+// RouteEvent 是路由决策载荷（FR-D1）：写在 turn/start 上，回答「这一轮派给了
+// 谁、凭什么」。
+//
+// 为什么落在 turn/start 而不是新事件类型：治理规则 ② 事件目录预算制——
+// EventKind 闭集仍是 11 种，只增载荷字段。旧日志没有 route（缺省不下发）
+// ＝「这一轮没装路由器」，照读。
+//
+// 值域权威在**装配侧**（agent/router：成员名、角色位、决策来源），本包只
+// 承载不定义——同 ToolResult.Code 的分层口径（session 只 import llm）。
+type RouteEvent struct {
+	// Name 是命中的成员名（空 = 主循环本体：规则与分类都没选中成员）。
+	Name string `json:"name,omitempty"`
+	// Role 是成员的角色位（manager / executor / auditor；空 = 本体没有声明）。
+	Role string `json:"role,omitempty"`
+	// Source 是决策来源：rule / classifier / fallback。
+	//
+	// **没有无来源的决策**：日志里任何一条 route 都能回答「凭什么选它」。
+	Source string `json:"source,omitempty"`
+	// Rule 是命中的规则关键词原文（仅 source=rule）。
+	Rule string `json:"rule,omitempty"`
+	// Detail 是「为什么没按规则走」的说明（分类器报错、返回未知名等）。
+	Detail string `json:"detail,omitempty"`
 }
 
 // Compaction 是压缩事件载荷：旧历史被 Summary 遮蔽，FirstKeptSeq 之后的
@@ -150,7 +215,8 @@ const CompactionSummaryPrefix = "[历史摘要]"
 // 载荷字段按 Kind 取用：Text（user/assistant）、Reasoning（assistant，思维链）、
 // FinishReason（assistant，模型停止原因）、ToolCalls（assistant）、
 // Usage（assistant，模型调用遥测）、ToolCall（tool/call）、
-// ToolResult（tool/result）、Reason 与 Error（turn/end）、Approval（approval/*）。
+// ToolResult（tool/result）、Reason 与 Error（turn/end）、Approval（approval/*）、
+// Route（turn/start，FR-D1 的路由决策）。
 type Event struct {
 	Seq       int64     `json:"seq"`
 	Kind      EventKind `json:"kind"`
@@ -175,6 +241,8 @@ type Event struct {
 	Skill *SkillEvent `json:"skill,omitempty"`
 	// Compaction 是压缩事件载荷（见 EventCompaction 与 Compaction 类型）。
 	Compaction *Compaction `json:"compaction,omitempty"`
+	// Route 是路由决策载荷（turn/start，FR-D1）；nil = 这一轮没装路由器。
+	Route *RouteEvent `json:"route,omitempty"`
 	// Error 是 turn/end 的失败详情：分类之外的诊断信息（出错原因、终止理由）。
 	//
 	// 只进日志、不进模型投影（project() 不投影 turn/end）——日志是审计凭据，

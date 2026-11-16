@@ -47,7 +47,8 @@
   "toolResult": {                  // tool/result 的载荷
     "callId": "call_1",
     "content": "{\"lines\": [...]}",
-    "isError": false               // 显式失败：守卫拦截 / 工具报错 / 参数非法
+    "isError": false,              // 显式失败：守卫拦截 / 工具报错 / 参数非法
+    "code": "tool-not-found"        // 失败的机器可辨分类（成功时缺省，见下表）
   },
   "usage": {                       // assistant 的模型调用用量
     "prompt_tokens": 1200,
@@ -56,7 +57,7 @@
     "total_tokens": 1600,
     "details": {"input": {"cache_read": 900, "cache_write": 0}, "output": {"reasoning": 0}}
   },
-  "reason": "completed",           // turn/end 的分类：completed|terminated|error|interrupted
+  "reason": "completed",           // turn/end 的分类：completed|terminated|error|aborted|max-tokens|interrupted
   "error": "...",                  // turn/end 的失败详情（分类之外的诊断信息）
   "approval": {                    // approval/* 的载荷
     "id": "ap-xxx",                // 审批请求 id（asked 与 decided 配对）
@@ -64,6 +65,13 @@
     "callId": "call_1",            // 对应 tool/call 事件的 CallID
     "reason": "...",               // asked 才有：为什么要人工确认
     "outcome": "approved"          // decided 才有：approved|rejected|cancelled|unavailable
+  },
+  "route": {                       // turn/start 的载荷（装了路由器才有，FR-D1）
+    "name": "coder",              // 本轮派给哪个成员（缺省 = 主循环本体）
+    "role": "executor",           // 角色位：manager|executor|auditor
+    "source": "rule",             // 决策来源：rule|classifier|fallback（恒有）
+    "rule": "重构",               // 命中的关键词（source=rule 才有）
+    "detail": "..."                // 为何回落 fallback（source=fallback 且分类器没定才可能）
   }
 }
 ```
@@ -81,13 +89,17 @@
   「被切开的」。
 - `toolCall.args` 与 `toolResult.content` 是**字符串**：前者是模型给的参数 JSON，
   后者是回填给模型的文本（成功时是工具返回值的 JSON 编码，失败时是失败原因）。
+- `route` 是 `turn/start` 的**载荷字段**（不是新事件类型）：宿主没配 `Config.Router`
+  时整个字段缺省，事件与本契约旧版逐字一致。`route.source` 恒为
+  `rule|classifier|fallback` 之一（没有无来源的路由）；`route.name` 缺省表示
+  本轮由主循环本体处理。路由决策**只在这一处**：同轮其他事件不夹带 `route`。
 - 事件对象**只增不改**：崩溃恢复只补事件，不回写已有事件（§3.2）。
 
 ### 2.2 事件目录（预算制）
 
 | kind | 载荷 | 投影为模型消息 | 说明 |
 | --- | --- | --- | --- |
-| `turn/start` | `turn` | ✗ | 一轮开始 |
+| `turn/start` | `turn` `route` | ✗ | 一轮开始；`route` 是本轮的路由决策（FR-D1，缺省 = 未装路由器） |
 | `turn/end` | `turn` `reason` `error` | ✗ | 一轮结束；`reason` 是分类，`error` 是详情（只进日志，不进模型投影） |
 | `user` | `turn` `text` | ✓ user | 用户输入 |
 | `assistant` | `turn` `text` `reasoning` `finishReason` `toolCalls` `usage` | ✓ assistant | 模型输出 |
@@ -95,6 +107,35 @@
 | `tool/result` | `turn` `toolResult` | ✓ tool | 工具结果回填（按 `callId` 配对） |
 | `approval/asked` | `turn` `approval` | ✗（仅审计） | 问了人工 |
 | `approval/decided` | `turn` `approval` | ✗（仅审计） | 人工答了（与 asked 同 `id` 配对） |
+
+**`turn/end.reason` 的六个值**（append-only 闭集：新增是**加值**，旧日志照读）：
+
+| reason | 含义 | 典型来源 |
+| --- | --- | --- |
+| `completed` | 正常作答 | 模型给出正文且未触顶 |
+| `max-tokens` | 输出触顶（**sticky**），但正文照旧交付 | `finish_reason=length/max_tokens` |
+| `terminated` | 扩展点显式请求终止本轮 | `DecisionCancel` |
+| `aborted` | 外部叫停：取消 / 超时 | `ctx.Canceled` / `DeadlineExceeded` |
+| `error` | 其余失败（模型不可用、空回复、钩子失败…） | 驱动内部错误 |
+| `interrupted` | 崩溃恢复时**合成**的收尾（驱动从不 live 发出） | `Session.Restore` |
+
+两个容易搞错的点：
+
+- **`aborted` 不是 `error` 的子类型替代**：分类说「谁结束了本轮」——被外部叫停是
+  `aborted`，自己走不下去才是 `error`。取消原因仍写在 `error` 详情里（分类不抹详情）。
+- **`max-tokens` 是 sticky 的**：本轮任一步触顶后，后续步即使正常完成也不得降级为
+  `completed`——被切开过的上下文已不可信，不代表后续结论正确。优先级：`terminated`
+  （人做的决定）> `max-tokens`（被动触顶）。
+
+**`toolResult.code` 的十五个值**（空串 = 成功，或未分类的旧路径）：
+
+`denied-by-guard`、`denied-by-hook`、`approval-rejected`、`approval-cancelled`、
+`approval-unavailable`、`payload-frozen`、`terminated`、`cancelled`、`tool-not-found`、
+`invalid-args`、`tool-error`、`registry-missing`、`hook-failed`、`post-execute-blocked`、
+`truncated-output`。
+
+值的权威定义在 `agent/execpath`（`Code*` 常量）：**文本给模型自纠，`code` 给统计与
+审计**——两者不互相替代（文本会改，分类不会；分类说不出细节）。`code` **不进模型投影**。
 
 **投影不变式**：assistant 的 `toolCalls` 与随后的 `tool/result` 按 `callId` 成对——
 投给模型的历史始终是合法的（缺 tool 消息会触发服务商报错）。产品层渲染时
@@ -115,7 +156,8 @@ turn/start → user → (assistant → tool/call* → tool/result*)* → assista
 ```
 
 - `tool/call` 按**模型顺序全部先落**，再执行、再按序回填 `tool/result`（为并发执行留形）。
-- 任何出错路径都以 `turn/end{reason:"error"}` 收尾，不留孤儿 turn。
+- 任何出错路径都以 `turn/end` 收尾，不留孤儿 turn；分类按「谁结束了本轮」
+  （`aborted` = 取消/超时，`error` = 自己走不下去，`max-tokens` = 输出触顶）。
 - 人工拒绝**不终止本轮**：模型应停止调工具、改为向用户说明——这需要循环继续一轮。
 - 扩展点请求终止本轮时 `turn/end{reason:"terminated"}`。
 - **模型没给出答复时也是 `error`，不是 `completed`**：既无正文也无工具调用

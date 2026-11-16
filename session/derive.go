@@ -144,8 +144,9 @@ func (s *Session) InterruptedTurn() int {
 		if turn <= best {
 			continue
 		}
-		// 正常收尾（completed / error / terminated）的轮次不算被中断。
-		if reason, ok := ended[turn]; ok && reason != "interrupted" {
+		// 正常收尾（completed / error / terminated / aborted / max-tokens）
+		// 的轮次不算被中断。
+		if reason, ok := ended[turn]; ok && reason != ReasonInterrupted {
 			continue
 		}
 		best = turn

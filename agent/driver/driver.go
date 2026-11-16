@@ -98,6 +98,16 @@ type RunContext struct {
 	// 驱动**不得忽略**它（当普通轮跑 = 宿主要求续跑却开了新轮，最坏的
 	// 结局）；不支持续跑的驱动应报错。
 	Resume *ResumeOptions
+	// Route 是本轮的路由决策（FR-D1；nil = 这一轮没装路由器）。
+	//
+	// 它是**交接位**不是驱动该算的东西：装配层每轮决定「派给谁」（成员 / 角色位 /
+	// 决策来源），写进调用方持有的 RunContext 副本；驱动只负责把它落成
+	// turn/start.route——决策进日志才谈得上「可回放」。
+	//
+	// 与 `Resume` / `PriorApproval` 同一性质：RunContext 里放的是**本轮**的
+	// 输入，不是运行期可变状态（可变状态一律进会话日志）。续跑时装配层**不
+	// 重算**路由：那一轮的决策已在日志里，重算会让同一轮出现两个决策。
+	Route *session.RouteEvent
 	// Compactor 是上下文压缩器（可选，nil = 不压缩）。每次决策前，超过
 	// token 预算（contextWindow - reserveTokens，PI 同款）时：从投影视图
 	// 定切割点（永不落在 tool 结果上）→ 模型生成结构化摘要 → 摘要作为
@@ -116,6 +126,12 @@ type RunContext struct {
 	OnCompactionFailure func(error)
 	// SystemPrompt 是静态系统引导词（可选，作为历史首条消息注入）。
 	SystemPrompt string
+	// RepeatReminder 控制「连续相同调用」的提醒节奏（可选，nil = 默认档位
+	// `[3,5,8]`、参数预览 500 字符）。
+	//
+	// 提醒是 **advisory**：不拦调用、不改参数，只在回填文本末尾附加一句
+	// 「你已第 N 次发同样的调用」——空转靠提醒模型改变策略，不靠硬杀。
+	RepeatReminder *RepeatReminder
 	// Stream 为 true 时优先走决策器的流式接口（若实现），
 	// 文本增量经 OnChunk 实时回调。
 	Stream bool
@@ -183,9 +199,14 @@ func CancelCause(ctx context.Context) error {
 }
 
 // validate 校验运行上下文的必要能力（fail-closed）。
+//
+// 装配期就拒绝非法配置：运行期才发现只会表现为「配置静默不生效」。
 func (rt *RunContext) validate() error {
 	if rt == nil || rt.Planner == nil {
 		return errors.New("driver: RunContext.Planner 未设置（fail-closed）")
+	}
+	if err := rt.RepeatReminder.Validate(); err != nil {
+		return fmt.Errorf("driver: RunContext 配置非法（fail-closed）: %w", err)
 	}
 	return nil
 }

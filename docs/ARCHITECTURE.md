@@ -59,7 +59,7 @@
 - **投影合法性不变式**：assistant 的 `ToolCalls` 与随后的 `tool/result` 按 CallID 成对——否则投出的历史对服务商非法（缺 tool 消息会报错）；进程被硬杀会在日志里留下无回执的 `tool/call`（append-only 不改写，洞就是发生过的事实），投影时给未配对调用补**合成中断回执**（带工具名与中断语义，按声明序补在首个非 tool/result 事件之前），保证对外历史永远合法——日志留洞，healed 的是派生态；
 - **日志顺序**：`tool/call` 按模型顺序全部先落，执行后 `tool/result` 按序回填，Seq 连续可重放（为并发执行留形，S4b 目前串行）；
 - **错误分级**：工具报错（含模型幻觉出的未注册工具）是**结果**，以 `IsError` 回填给模型让它自我纠正，不中断 turn；只有落盘失败与决策失败才中断，且都以 `turn/end{reason:error}` 收尾，不留孤儿 turn；
-- **收尾带详情**：`turn/end` 的 `reason` 是分类（completed / terminated / error / interrupted），另带 `error` 字段记详情（出错原因、终止理由，上限 4KB 按 UTF-8 边界截断）——**只进日志、不进模型投影**（`project()` 不投影 `turn/end`）。理由：日志是审计凭据，失败若只有分类，事后只剩“失败了”三个字，无从追查是模型不可用、证书过期还是守卫拦的；完整错误仍由返回值交给宿主，二者不互相替代；
+- **收尾带详情**：`turn/end` 的 `reason` 是分类（completed / max-tokens / terminated / aborted / error / interrupted），另带 `error` 字段记详情（出错原因、终止理由，上限 4KB 按 UTF-8 边界截断）——**只进日志、不进模型投影**（`project()` 不投影 `turn/end`）。理由：日志是审计凭据，失败若只有分类，事后只剩“失败了”三个字，无从追查是模型不可用、证书过期还是守卫拦的；完整错误仍由返回值交给宿主，二者不互相替代；
 - **能力缺口 fail-closed**：未装 `RunContext.Tools` 却要求工具时直接报 `react.ErrToolsUnsupported`，且**不写 assistant 事件**（避免留下非法历史）；
 - **用量分协议读取（Anthropic 的 usage 落在两个事件）**：Anthropic 把用量拆开——`message_start.message.usage` 给**输入侧**（input_tokens + 缓存创建/读取明细），`message_delta.usage` 给**最终快照**（含 output_tokens + thinking 明细）。适配器**两侧都读、逐字段合并**（输入侧以 message_start 为权威，输出侧取 message_delta；到达哪侧取哪侧）——只读 message_delta 的网关（实测内网 MoGo 即是）会让全部用量丢失（tokens 恒为 0）。注意 Anthropic 的 `total` 口径 = 输入 + 输出 + 缓存创建 + 缓存读取（缓存单列在 Details 里，不含在 prompt），与 OpenAI 的 total = prompt + completion **不同口径**——跨协议累加会话 token 时须知这个差异。
 - **分项之和 = 总计（按协议各自的口径）**：OpenAI 的 prompt **含**缓存命中 → `total = prompt + completion`；Anthropic 的 input **不含**缓存 → `total = input + 缓存写 + 缓存读 + 输出`。MoS 的显示统一拆成"新鲜输入 / 缓存读 / 缓存写 / 输出 / 共"，两种协议下**分项之和都等于总计**（session 与适配器都有不变式测试守着）。
@@ -1292,6 +1292,172 @@ mos-web 是本仓库的宿主实现之一。核查结论：**它已覆盖什么�
 | S8.5-B 工具形态与执行体 | ✅（2026-11-07：`tool.Tool` 封装（`subagent__<name>`）+ `ChildRegistry` 白名单交集 + 固定结构回执 + 工具级超时与取消透传落地；「独立子会话」改由 S8.5-C 装配层落地，见切片口径修正） |
 | S8.5-C 装配层接线 | ✅（2026-11-07：`Config.SubAgents` + 默认 Runner（独立子会话 + 白名单子注册表 + 模型覆盖）+ 清单进静态提示词（`<available_subagents>`）+ `Describe()` 快照 + 模型覆盖装配期校验落地） |
 | S8.5-D 文档与示例 | ✅（2026-11-07：README / ARCHITECTURE / PRD 状态同步 + `examples/subagent`（两个子代理声明 + 可跑示例）） |
+
+### 3.19 Agent Loop 升级（FR-D9：Turn 语义 + 错误注入反馈）
+
+> **范围**：PRD FR-D9 =「Agent Loop 升级：Turn 语义完善 + 错误注入反馈（错误信息解释『为何违反规则 + 正确做法』，Linter 报错即上下文工程）」；验收 =「错误注入后模型自纠成功率可观测（测试集）」。
+> **顺位**：v0.3.0 三项（FR-D9 → FR-D1 → FR-D2）的第一项。D9 是 D1/D2 的地基——Coordinator 的派发拒绝与 Auditor 的审计拒绝都要先有统一的「为何违反 + 正确做法」措辞与**可统计**的失败分类，否则三权分离只有职责、没有可观测性。
+> **两个不变量约束本节的取舍**：① **事件预算制**（治理规则 2）——不新增事件类型，分类只落在**已有** `tool/result` 载荷的新字段与 `turn/end.reason` 的既有闭集里；② **日志即事实**——分类进日志（审计 / 统计），文本进投影（模型自纠），两者不互相替代。
+> **状态**：✅ **S10.1-A~D 全部落地**（2026-11-15），一页说明见 [docs/s10.1-loop-upgrade.md](s10.1-loop-upgrade.md)。
+
+#### PI / DSH 参考分析 — Turn 收尾语义
+
+| # | 维度 | 内容 |
+| --- | --- | --- |
+| ① | **PI 的做法** | **停止原因在协议层就分了类**：`packages/ai/src/types.ts:497` 的 `StopReason` 是 7 值 union——`"pending"` ／ `"stop"` ／ `"length"` ／ `"toolUse"` ／ `"error"` ／ `"aborted"` ／ `"deferred"`。**`turn_end` 事件不带分类**：`packages/agent/src/agent-loop.ts` 的 `turn_end` 载荷只有 `{message, toolResults: []}`，没有「本轮为何结束」的结构化字段，宿主要自己看 `stopReason` 拼。收尾顺序固定：`error` ／ `aborted` → `finishTurn` → `turn_end` → `agent_end{messages}` → 提前返回。`length` 不进收尾分类，而是先把该步**全部**工具调用改成失败回填（见下节），再继续本轮。 |
+| ② | **DSH 的做法** | **`turn/end` 自带七值 sum type**：`packages/core/session/src/types.ts:195-290` 的 `TurnEndReasonMap`——`completed` ／ `aborted{reason: TurnEndCancelCause}` ／ `blocked` ／ `error{error: LlmFailure}` ／ `max-tokens` ／ `interrupted` ／ `forked`，注释明写 **merge-extensible**（TS interface merging，插件可加 variant）。语义分层：`aborted` 的 cause 是结构化的 `user` ／ `parent` ／ `hook{reason}` ／ `disposed` ／ `legacy`（`abortedCancelCause(signal)` 只复制 `turn/end` 需要的字段——Node fetch 会往 `reason` 上赋 stack，`Session.append` 会拒绝不可 JSON 化数据）；`error` 的 code 只有 `TOOL_ACTIVATION_FAILED` 或 `UNKNOWN`（`LlmError` 保事实原样，其他走 `errorChain` 平铺）。**`interrupted` 只在事后发**：crash-orphaned turn 由 resume 对末尾未收尾的日志 append、`session-query` 冷读合成——loop **从不 live 发出**，崩溃前事件原样保留。**`blocked` 来自 preStep 拒绝**：`packages/core/agent-loop/src/agent.ts:333-425` 的 `turn()` 里 `decision.kind === 'reject'` → `turnEnds = {kind:'blocked'}` → 不开步直接收尾；`PreStepDecision` 定义在 `packages/core/agent/src/runtime-types.ts:139`。**`max-tokens` 是 sticky 的**：`if (turnEnds === null \|\| turnEnds.kind !== 'max-tokens') turnEnds = stepEnd;`——原注释 "once any step hits the ceiling, later steps that complete normally must not downgrade the turn outcome"。收尾在 `finally` 里 append 整个结构化对象。对外映射见 acp codec：`max-tokens → max_tokens`、`blocked → end_turn`。 |
+| ③ | **共识 / 分歧** | **共识**：① 收尾必须是**结构化分类**，不是一句自由文本；②「被取消」「出错」「触顶」三者必须可分辨（宿主 UI 与审计都靠它）；③ 收尾事件要在本轮所有副作用**之后** append，失败也要 append（DSH 在 `finally` 里 append、写失败 throwError；PI 先 `finishTurn` 再 emit）。**分歧**：① **分类归属**——PI 停在协议层 `StopReason`，收尾事件不带语义；DSH 提到会话层 `turn/end`。PI 的代价是宿主自己拼；DSH 的代价是一次 turn 内多步的差异被压平（所以要用 sticky `max-tokens` 保留痕迹）。② **取消算不算错误**——PI 把 `aborted` 与 `error` 当同类提前返回（只 stopReason 不同）；DSH 给 `aborted` 独立 kind + 结构化 cause。③ **触顶算不算完成**——PI 只把 `length` 处理成工具调用失败、正文照旧交付；DSH 明确它是独立收尾且不可被后续正常步骤降级。 |
+| ④ | **MoS 的取舍与理由** | **取 DSH 的「分类在会话层」**：`turn/end` 已是公开契约（`docs/platform-contract.md:59`），宿主与审计都按它读，再加一层 `StopReason` 反而要宿主拼。代价：多步差异被压平 → 用 sticky `max-tokens` 保留痕迹（照抄 DSH 的理由）。**补两个分类，不动其余**：`aborted`（本轮被取消）与 `max-tokens`（任一步触顶）。理由：这两条现在都被记成**别的东西**——取消被 `explainCancel`（`react.go`）折成 `error`，宿主只能字符串匹配「用户点了停止」；被截断的完成被记成 `completed`，即**把失败记成成功**（违背 NFR 审计不变式）。`terminated` 保留（扩展点终止本轮，见 ⑤）。**不取 `blocked`**：DSH 的消费者是 preStep 的「拒绝进入」决策（`{kind:'reject'}`），而 MoS 的 `hook.HookPreStep` 是 waterfall 改写通道：返回错误会把本轮以 `error` 收尾（`decide` 里包装成 `react: pre-step 钩子: %w` 冒泡），**没有「干净地拒绝进入」的决策位**；要出 `blocked` 得先给 pre-step 加一个 Decision 字段，而**当前没有消费者**——按 `hook` 包的目录预算制纪律（「没有消费者的环节不是扩展点，是债务」），等 D1/D2 的监督者真需要「策略不让继续」时再加。代价：宿主暂时分不出「策略不让继续」与「出错了」，两者都用 `error` + 详情表达。**不取 `forked`**：MoS 没有 fork 会话能力，不做没有消费者的枚举。**取消原因仍走 `Error` 文本、不新增结构字段**：`driver.CancelCause`（`driver.go:163-170`）已能分辨「宿主 cause / 兜底 cause / 普通 cancel / 超时」，`explainCancel` 把它拼进详情；DSH 的结构化 cause 增量在「机器可辨的 cause kind」，而 MoS 只有两条来源、没有 `parent` ／ `hook` ／ `disposed` 多态，为一个不存在的多态加字段是过度设计。**reason 收成常量**：`session.ReasonCompleted` ／ `ReasonTerminated` ／ `ReasonError` ／ `ReasonInterrupted` ／ `ReasonAborted` ／ `ReasonMaxTokens`——现在 `"completed"` ／ `"terminated"` ／ `"error"` ／ `"interrupted"` 四个字面量散在 6 处（`react.go` 3 处写入、`persistence.go` 1 处写入、`derive.go:148` 与 `state.go:137` 两处判定；另有 `derive.go:122` 一处注释），拼错一个字母就是静默的语义漂移。**不加 Go 侧自定义类型**（`type TurnReason string`）：`Event.Reason` 是 JSON 契约的 string，加类型只会到处 `string(...)`。 |
+| ⑤ | **两家都没有的空白** | **① `terminated` 这一 kind**：DSH 的 `cancel` 决策是**调用级**（`packages/core/tools/src/pipeline.ts:195-235`：`decision.kind === 'cancel'` → `toolAbortedBeforeDispatchResult()`，该调用记 aborted-before-dispatch、turn 继续），只有 preStep `reject` 才 blocked 整轮；MoS 的 `DecisionCancel` 是 **turn 级**（`execpath` 的 `p.term = true` + 同批跳过 + `turn/end{terminated}`）。**这是 MoS 既有语义，本节不改**（改它等于改扩展点契约），但登记在此：两者的「取消」范围不同，对账时不可混同。风险：从 DSH 迁来的宿主会以为 cancel 只影响一次调用 → 缓解：`hook.DecisionCancel` 注释与 `platform-contract.md:120` 都写明「终止本轮」。**② 空回复 fail-closed 优先于 `max-tokens`**：PI/DSH 都不做「既无正文也无工具调用」的判定（PI 在 `packages/ai/src/api/openai-completions.ts` 里直接**跳过**这类 assistant 消息）。MoS 的 `ErrNoAnswer` 在 `blankAnswer(action)` 时以 `error` 收尾，本节把顺序钉死：**先判空回复（error），再判截断（max-tokens）**——空回复是更强的失败信号，若先判触顶会把它降级成「被切开的完成」，把「只写了思维链就收手」掩盖掉。 |
+
+#### PI / DSH 参考分析 — 错误注入反馈
+
+| # | 维度 | 内容 |
+| --- | --- | --- |
+| ① | **PI 的做法** | **截断的工具调用一个都不执行**：`packages/agent/src/agent-loop.ts` 的 `failToolCallsFromTruncatedMessage`——`stopReason === "length"` 时把该步**全部**工具调用逐条 emit `tool_execution_start` ／ `tool_execution_end`，并回填固定文案 `Tool call "${toolCall.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`（`isError=true`、`terminate=false`，本轮继续）。源码注释点明风险：流式参数经 best-effort JSON salvage parser 收尾，截断消息能产出「能解析、能校验、但静默不完整」的参数——**一个都不可安全执行**。**工具失败是结果不是异常**：`createErrorToolResult` ／ `createToolResultMessage`（content `?? []`、isError、durationMs），注释 "Never rejects for tool failures"。**每条回填自带正确做法**：`Tool ${toolCall.name} not found`（未注册）、`Operation aborted`（beforeToolCall 前已 abort）、`createErrorToolResult(beforeResult.reason \|\| "Tool execution was blocked")`（钩子阻断）；工具内文案同理，如 `edit-diff.ts` 的 "must match exactly including all whitespace…Please provide more context to make it unique"。**批级终止是显式决策**：`shouldTerminateToolBatch` 只有**全部**调用都 `terminate === true` 才收束本批。**PI 没有重复调用检测**（`packages/agent/src` grep `repeat` ／ `doom` ／ `loop detection` = 0 匹配）——空转提醒只有 DSH 对位。 |
+| ② | **DSH 的做法** | **两种反馈入口**：`PreToolDecision` 的 `deny{reason, info?}`（不执行 + 理由回填）与 `PostToolDecision` 的 `block{feedback: ContentBlock[]}`（把结果替换成纠正性 error result）；两者都能带 `additionalContexts?: UserMessage[]`——上下文**跟着结果**进循环（active-batch FIFO），不另开通道。**审批四态给三种不同理由**（`pipeline.ts:436-490` 的 `serviceAsk`）：无 approval 服务 → `approvalDenial(ask.reason ?? 'tool "X" requires approval (not yet supported)', APPROVAL_UNAVAILABLE)`；`allowed-once` → allow；`rejected` ／ `cancelled` ／ `unavailable` → 三种**不同 code** 的 deny（模型能区分「人说不」与「通道不在」），每个 denial 带 `{name: 'ApprovalError', code}`。**错误码是持久化契约**（`packages/core/tools/src/error-codes.ts`）：`APPROVAL_REJECTED` ／ `APPROVAL_CANCELLED` ／ `APPROVAL_UNAVAILABLE` 的值即契约、消费方比字符串；另有 `TOOL_ABORTED` ／ `TOOL_ABORTED_BEFORE_DISPATCH`（`contracts.ts:265-268`）。**重复调用提醒是 advisory guard**（`packages/guard/repeat-tool-reminder/src/index.ts`）：`thresholds` 默认 `[3,5,8]`（升序、首档 gentle）；`include` ／ `exclude` 是**调用时**通配谓词（匹配不到已装工具也合法）；装配期 fail-loud（空 ／ 非整数 ／ <2 ／ 重复 → throw，绝不静默回落）；文案两档——`GENTLE_REMINDER` 末尾 "if the task is not complete, try a different approach or different arguments instead of repeating the call"，`detailedReminder(toolName, count, canonicalArguments)` 展开 tool ／ consecutive_calls ／ arguments + "The repeated calls are not making progress. Do not call this tool with these exact arguments again."；比较与预览前先 `canonicalize`（`JSON.stringify(sortJsonValue(...))` 深度键排序）；`argumentsPreviewChars` 默认 500（只限提醒长度、不限检测）；注入走 `prependContext` 且带 `REMINDER_SOURCE` 标签（**无标签上下文在派生历史里会渲染成 user prompt**）。**post-execute 可加重不可洗白，失败文本有兜底**：`block` 的 feedback 经 `failureMessageFromContent()` 变失败消息（text 块 `join('\n')`，空则 `'tool result blocked by post-execute policy'`）；`accept` 不可同时替换 `value` 与 `content`（TypeError）。注：`packages/feedback/command-feedback` ／ `message-feedback` 是**人类对会话的反馈**（`/feedback` 命令、消息级评分），不是模型错误注入，本节只借鉴其可观测口径、不抄。 |
+| ③ | **共识 / 分歧** | **共识**：① 工具失败**是结果不是异常**（都不中断 turn；中断的只有落盘失败与决策失败）；② 每条失败文本要写「为何 + 正确做法」，而不只是「失败」；③ 空转靠**提醒**（advisory）不靠硬杀；④ 拒绝逐条独立（拒绝一条不影响同批其他调用）。**分歧**：① **分类的存在形态**——PI 只有文本（`isError` 布尔 + 文案），DSH 有 `{name, code}` 机器可辨与「值即契约」的常量表；② **反馈注入通道**——DSH 有 `additionalContexts`（结果携带上下文进循环），PI 只能靠结果文本；③ **重复检测粒度**——DSH 有阈值数组 ／ 通配谓词 ／ 参数规范化 ／ 两档文案，PI 完全没有。 |
+| ④ | **MoS 的取舍与理由** | **文本 + code 双轨，不引入 `additionalContexts`**：文本（`ToolResult.Content`）给模型自纠，code（新字段）给统计与审计。理由：MoS 的投影只有 `user` ／ `assistant` ／ `tool` 三种消息（`session.project()`），没有「结果携带上下文」的位置；要加得改投影与协议映射（`session → llm.Message`），那是 M4 的事。代价：DSH 那种「工具自己往上下文塞一条消息」做不了 → 缓解：`tool/post-execute` 只能改结果文本，但结果文本本身就是上下文。**code 落 `tool/result` 的新字段，不改事件目录**：`session.ToolResult` 加 `Code string`（`json:"code,omitempty"`）。理由：PRD 验收要「自纠成功率可观测」，靠文案 grep 统计会随措辞改动而崩；加字段向后兼容（旧日志读出空串，产品层已声明「不得假设某字段一定存在」）。**值域权威定义在执行侧**（`execpath.Code*`），`session` 只承载不定义——守 `session ← 叶` 的依赖方向（`execpath` 至今不 import `session`，注释明说「日志语义属驱动，避免执行语义与日志语义纠缠」）。**code 不进投影**：`project()` 只用 `CallID` ／ `Content` ／ `IsError`；DSH 的 code 是给程序比的，不是给模型读的，写进 content 会污染上下文。**文案定形状、不逐条重写**：既有拒绝文案多数已带「正确做法」（`execpath` 的审批四态、`observe.go` 的 write ／ edit 拒绝、`tool` 的未知工具），本节只补齐缺「为何」的几条并把格式定成契约 `<现象>；<为何违反规则>；<正确做法>`。理由：大面积重写会把 58 个 react 测试与宿主侧文案断言全部打散，收益只是措辞整齐——不值。**重复提醒升级三件事，其余不做**：（a）**参数规范化**——现在用 `Call.Args` 原文比较（`key := oc.Call.Name + "\x00" + oc.Call.Args`），同一组参数换个键序就判不出重复，改 `canonicalizeArgs`（解析 → 深度键排序 → 重新编码；解析失败退回原文，**不误判为相同**）；（b）**档位可配**——`driver.RepeatReminder{Thresholds []int, MaxArgsPreview int}`，nil 取默认 `[3,5,8]`（对齐 DSH），`Validate()` 装配期 fail-loud（空 ／ <2 ／ 非升序重复 → 报错，运行期 fail-closed，绝不静默回落）；（c）**两档文案**——首档保留既有锚点「连续第 N 次」并补「为何」与「正确做法」，后续档加参数预览与「不要再用完全相同的参数调用」。**不做 `include` ／ `exclude` 通配谓词**：DSH 需要它是因为部署里 MCP 工具成百上千、要按命名空间排除；MoS 的工具面由装配层决定、可见集已是显式声明（`Registry` 的 visibility + deferred），在驱动里再加一层名字匹配是重复机制——宿主真要「只对某类工具开提醒」应做成 guard（`GuardBus` 上的策略），而不是驱动里的字符串匹配。**不做** 逐字英文文案 ／ `prependContext` ／ `REMINDER_SOURCE` 标签：MoS 的提醒拼在 `tool/result` 的 content 末尾（不是独立上下文消息），没有「无标签上下文渲染成 user prompt」那个坑；文案保持中文（与全仓一致）。 |
+| ⑤ | **两家都没有的空白** | **① code 落进事件日志的扁平字段**：DSH 的 `ToolErrorInfo` 是**内存侧**的失败分类（`contracts.ts` 的 `ToolFailure{message, info?}`、`error-codes.ts` 的常量即取值），落库事件里的等价字段**我未逐一核对**（未找到 `tool/result` 事件 schema 里对应 `code` 的定义）——不写「DSH 也这么做」。MoS 取「日志里要能统计」这一条，用一个扁平 `code` 字段，不抄其对象形状。理由：日志是 append-only 的审计凭据，扁平字段能直接 group by。风险：`code` 一旦发布就是新的架构契约，值域不好改 → 缓解：做成**闭集常量**（`execpath.Code*`），新增必须改常量表 + 文档，禁止散落字面量。**② 「值域定义与承载分离」**：两家都没有这种做法（DSH 的 code 常量与结果对象同包）。MoS 是分层逼出来的（`session` 不能 import `execpath`，`execpath` 不能 import `session`）——**结构性选择**，风险是两处漂移 → 缓解：`session.ToolResult.Code` 的注释点名权威来源，测试用 `execpath.Code*` 落库再读回。 |
+
+#### MoS SDK 侧设计
+
+| 落点 | 内容 | 依赖 |
+| --- | --- | --- |
+| `session` | `turn/end.reason` 收成常量闭集：`ReasonCompleted` ／ `ReasonTerminated` ／ `ReasonError` ／ `ReasonInterrupted` ／ **`ReasonAborted`** ／ **`ReasonMaxTokens`**（后两个新增，字面量即契约）；`ToolResult` 加 `Code string`（值域权威在 `execpath`，本包只承载）；包注释的 reason 目录与 `derive.go` ／ `state.go` 的判据同步 | → `llm`（不变） |
+| `tool` | 新增两个 sentinel：`ErrUnknownTool`（未注册工具名）、`ErrInvalidArgs`（参数非法），`Registry.Call` 与 `Parse` 用 `%w` 包装——执行通道据此把「幻觉工具名」「参数坏」「工具自己报错」分三类 | 不变 |
+| `agent/execpath` | `Code` 类型 + 常量闭集（`denied-by-guard` ／ `denied-by-hook` ／ `approval-rejected` ／ `approval-cancelled` ／ `approval-unavailable` ／ `payload-frozen` ／ `terminated` ／ `cancelled` ／ `tool-not-found` ／ `invalid-args` ／ `tool-error` ／ `registry-missing` ／ `hook-failed` ／ `post-execute-blocked` ／ `truncated-output`）；`Outcome.Code` 与内部 `plan.code`；preflight ／ `runGroup` ／ `runOne` ／ `finalize` 的每条失败分支打标 | 不变 |
+| `agent/driver` | `RepeatReminder{Thresholds []int, MaxArgsPreview int}` + `Validate()`（fail-loud）；`RunContext.RepeatReminder *RepeatReminder`（nil = 默认 `[3,5,8]`、预览 500） | 不变 |
+| `agent/driver/react` | 收尾五出口：`aborted`（ctx 被取消 ／ 超时，`driver.CancelCause` 非 nil）／ `max-tokens`（sticky，任一步 `truncatedFinish`）／ `completed` ／ `terminated` ／ `error`（空回复优先于 `max-tokens`）；落 `tool/result` 时转发 `Code`；截断回填打 `truncated-output`；重复提醒改 canonicalize + 档位制 + 两档文案 | → `session`, `execpath`（既有） |
+| 文档 | 本节 + `docs/s10.1-loop-upgrade.md`（一页）；`platform-contract.md` 的 reason 枚举与 `code` 字段；README 可观测节 | — |
+
+**切片顺序与验收门**（每片：`go test ./...` 全绿 + 本节状态同步 + 一页说明）
+
+| 片 | 内容 | 验收 |
+| --- | --- | --- |
+| **S10.1-0** ✅ | PI/DSH 参考分析（本节）+ 一页说明 `docs/s10.1-loop-upgrade.md` | 本节落文档；取舍有结论与代价 |
+| **S10.1-A** ✅ | Turn 语义：`session.Reason*` 常量 + `aborted` ／ `max-tokens` 两个新收尾 + sticky 与「空回复优先」判定顺序 | 单测：取消 → `aborted` 且详情含原因；截断完成 → `max-tokens`；触顶后补救成功仍为 `max-tokens`（sticky）；空回复 + 触顶 → `error`（顺序）；旧 reason 字面量不变（append-only 兼容）——`react/turnend_test.go` |
+| **S10.1-B** ✅ | 错误注入分类：`execpath.Code*` + `Outcome.Code` + 全分支打标 + `session.ToolResult.Code` + 驱动转发 + `tool.ErrUnknownTool` ／ `ErrInvalidArgs` | 单测：守卫拒绝 ／ 扩展点拒绝 ／ 审批四态 ／ 载荷冻结 ／ 幻觉工具名 ／ 参数非法 ／ 工具报错 ／ 派发前取消 ／ 终止 ／ 截断 ／ post 钩子加重 —— 每类落库后 `Code` 都对得上；未命中 code 的旧路径为空串——`execpath/code_test.go` |
+| **S10.1-C** ✅ | 重复提醒升级：`canonicalizeArgs` + `RepeatReminder` 档位制 + 两档文案 + 装配期校验 | 单测：键序不同判为同一调用；档位 3 ／ 5 ／ 8 各提醒一次；非法 thresholds → 装配期报错（不静默回落）；既有「连续第 3 次」断言仍成立——`driver/repeat_test.go`、`react/canonicalize_test.go` |
+| **S10.1-D** ✅ | 文档同步（ARCHITECTURE ／ platform-contract ／ README）+ 本节状态 | 三处状态同步；改动包 `go test` 全绿（`sandbox` ／ `tool/builtin` 依赖本机沙箱权限，与本片无关） |
+
+**自创点与风险登记**
+
+| 自创点 | 理由 | 风险 | 缓解 |
+| --- | --- | --- | --- |
+| `aborted` 独立 kind（DSH 有，PI 无；MoS 之前折进 `error`） | 取消被记成「出错」，宿主只能字符串匹配判断是否为人工停止 | 宿主要更新 reason 分支；产品层 UI 想「绿色停止」需认新值 | 新增值而非改旧值（append-only 兼容）；`platform-contract` 同步枚举；`derive.go` ／ `state.go` 的判据里 `aborted` 天然归「未完成」 |
+| `max-tokens` sticky | 截断的完成被记成 `completed` ＝ 把失败记成成功 | 补救成功的轮次也标 `max-tokens`，宿主可能误读为「没完成」 | 文档写明「sticky 是可观测事实」；分辨哪一步触顶看 `assistant.finishReason` |
+| `ToolResult.Code` 扁平字段 | PRD 验收要可统计；文案 grep 会随措辞漂移 | 新架构契约，值域一旦发布不好改 | 闭集常量 + 文档 + 交叉测试（`execpath.Code*` → 落库 → 读回） |
+| 值域定义在执行侧、承载在 `session` | 分层：`session` 只 import `llm`，`execpath` 不 import `session` | 两处漂移（常量改名、字段漏填） | 注释点名权威来源；`react` 转发处做一对一透传，不做二次映射 |
+| 默认阈值 `[3,5,8]` 对齐 DSH | 有出处可核对，避免自创节奏 | 与旧行为（3、6、9 等比）不同：第 6 次不再提醒 | 旧断言只锚定「第 3 次恰 1 条」，仍成立；`Describe()` 不需要暴露（驱动内部行为） |
+
+**明确不做（附理由）**
+
+| 项 | 理由 |
+| --- | --- |
+| `blocked` 收尾 | 需要 pre-step 新增「拒绝进入」决策位（现在钩子只能改写消息，或返回错误把本轮搞成 `error`），当前没有消费者——事件 ／ 钩子预算制：「没有消费者的环节不是扩展点，是债务」。等 D1/D2 的监督者需要时再加 |
+| `forked` 收尾 | MoS 没有 fork 会话能力 |
+| 结构化 cancel cause | MoS 只有两条取消来源（`context.WithCancelCause` ／ `driver.WithCancelCause`），没有 DSH 的 `parent` ／ `hook` ／ `disposed` 多态 |
+| `additionalContexts`（结果携带上下文进循环） | 投影只有三种消息，没有承载位；要改投影与协议映射，属 M4 |
+| 重复检测的 `include` ／ `exclude` 通配谓词 | 工具面由装配层显式声明，驱动里再加名字匹配是重复机制；该能力应做成 guard |
+| 逐字英文文案 ／ `REMINDER_SOURCE` 标签 | MoS 的提醒拼在 `tool/result` 文本末尾，不是独立上下文消息，没有「无标签渲染成 user prompt」的坑 |
+| Golden 测试集（自纠成功率量化） | 归 M4 ／ FR-E4；本节只交付**可统计标记**（`code` + `reason`），不交付评估体系 |
+
+### 3.20 Coordinator 路由与三权分离（FR-D1 + FR-D2）
+
+> **顺位**：v0.3.0 三项（FR-D9 → FR-D1 → FR-D2）的第二、三项，**一并设计、连片落地**。只做 D1 = 有路由没职责边界（路由到一个「谁都能干任何事」的成员，等于给模型换个开场白）；只做 D2 = 有职责没派发（角色声明完没人按意图选它）。
+> **状态**：✅ **S10.2-A~E 全部落地**（2026-11-15），一页说明见 [docs/s10.2-routing.md](s10.2-routing.md)；切片与验收门见本节末表。
+
+#### 0. 与 PRD 对账：旧形态不可移植（决策记录）
+
+PRD §5.4 的验收写「基于 `agent/router` 扩展」——**包名沿用，形态重建**。理由是可核对的事实，不是偏好：
+
+| 旧形态依赖（`main_bak1015:agent/router/router.go`） | 当前树（`HEAD`） |
+| --- | --- |
+| `HybridRouter` 按 `DriverFactory` 造**四种循环**（`planner.DriverReact` ／ `DriverPlanExec` ／ `DriverReflection` ／ `DriverScripted`） | `agent/driver` 只有 `react` 一个驱动；`agent/driver/{planexecute,reflection,scripted}` 不存在 |
+| `planner.Classifier`（`main_bak1015:planner/classify.go`，`Classify(ctx, input, history)`） | `planner` 只有 `Planner` ／ `StreamingPlanner`；`Classifier` 与 `Driver*` 常量都不存在 |
+| `Rule{Keyword, Driver}` 选驱动 | 无可选驱动 → 路由到驱动是**单元素集合上的决策**（零信息量，且决策无法证伪） |
+
+移植 = 先实现三个驱动 + 分类器，这属于 PRD S4a「PlanExecute / Reflection / Scripted 按 PRD 逐个回填」的范围，**不是 D1 的东西**（能力即证据：为路由造驱动，是让路由去追一个它自己造出来的需求）。先例：Skills 重做选了「按现有接缝重建」而非搬运旧包。
+
+#### 1. 范围：路由到「角色成员」，不是路由到「循环」
+
+当前树里真正**可派发且彼此不同**的东西只有三样：给模型的静态指令、模型看得见的工具面、审计门信任的范围。所以 D1 的路由目标是**成员（Member）**：
+
+```text
+Member = 名字 + 角色位 + 一句话职责（进分类器提示词） + 职责说明（进系统提示词）
+       + 工具面白名单 + 路由关键词（规则硬路由） + 审计信任范围（只能收窄审计门）
+```
+
+拓扑即 PRD 要的「**监督者／层次化**」：`fallback` = 监督者本体（主循环自己处理，也能在自己的工具面里调 `subagent__*` 继续下派），成员 = 专家（规则命中就直达）。
+
+#### PI / DSH 参考分析
+
+> **核对口径声明**：本会话的文件访问范围只覆盖本仓库，PI（`/Users/puras/workspace/source/pi`）与 DSH（`/Users/puras/workspace/source/deepseek-harness`）源码**不可读**。下表引用一律取自本仓库已核对过的记录（§3.18 ／ §3.19 的实查条目），**不新增无法核对的出处**；本轮新起的疑点登记为「待核对」，不编造行号。
+
+| 项 | 内容 |
+| --- | --- |
+| ① **PI 的做法** | **没有路由／编排层**（§3.18 实查结论：PI 没有子代理委派层，只有可复用的 agent loop；委派由 codemode 脚本替代）。其编排是「单一 loop + 工具」，不存在「按意图选执行者」的接缝——**未找到对应实现**。 |
+| ② **DSH 的做法** | 有 `packages/subagent/*` 包族（§3.18 实查：provider 接缝 + one-shot/continuable + 能力探测 fail-closed + 深度闸 + `toolFilter`／父策略向下委派 + 异步 id 通知）；**派发是「按名字取 provider」而不是「按意图分类」**——选谁由模型在 function calling 里点名，宿主只负责把名字解析成执行者。同样**未找到「意图 → 执行者」的路由实现**。 |
+| ③ **共识 / 分歧** | 共识：**两家都不做「框架层意图路由」**——派发都是模型驱动的（DSH 模型点名 provider；PI 模型写 codemode 调工具）。分歧：DSH 把「派发」做成运行期创建会话（重量级、可续），PI 干脆没有这一层。**两家的共同代价**：一旦模型选错执行者，日志里只有「模型调了 X」，没有「为什么是 X、有没有更该选的 Y」——事后无法审计**选路本身**，而这正是 PRD 要「确定性可审计」的理由。 |
+| ④ **MoS 的取舍与理由** | **取 DSH 的「执行者是一等声明对象」，不取它的「派发全靠模型点名」**：宿主声明成员表（装配期固定，对齐技能／子代理的既有纪律），先按**规则硬路由**（声明序、大小写不敏感包含、先命中先选——确定性可重算），规则未命中才由**分类器兜底**（可选，nil 则直接 fallback），分类器失败／返回未声明名一律 fallback 并**把原因记进日志**。代价：路由正确性依赖宿主写的关键词表质量；关键词表为空时退化成「永远 fallback」，与未装路由器等价（零开销降级）。**不取「模型点名」做主路径**：那是 D3 已有的 `subagent__*`，框架再抄一遍就成了同一件事的两种做法（重复机制）。 |
+| ⑤ **两家都没有的空白（MoS 自创，须登记）** | ① **「意图 → 成员」的确定性路由 + 决策落日志**（`turn/start.route`）：两家都只有「模型点了谁」，没有「框架选了谁、依据是什么」。理由见 ③ 的代价；风险：新增一份可被宿主写错的规则表 → 缓解：装配期校验（重名／空名／未知角色／未知 fallback 全报错）+ `Describe()` 暴露成员表 + 决策必带 `source`（`rule` ／ `classifier` ／ `fallback`），**没有无来源的路由**。② **角色位（`manager` ／ `executor` ／ `auditor`）作为装配期声明的结构**：DSH 的子代理只有「深度」没有「职责位」，PI 无此概念。理由：D2 的三权分离要能被**校验**而不只是被文档描述。 |
+
+#### 2. D2 三权分离：靠结构保证，不靠文档自律
+
+| 职责 | 落点 | 结构保证（装配期校验，fail-closed） |
+| --- | --- | --- |
+| **Manager（派发）** | 角色位 `manager` 的成员；`fallback`（监督者本体）也是派发位 | 角色位必须显式声明且合法（空／未知 → 装配报错，不猜 executor） |
+| **Executor（执行）** | 角色位 `executor` 的成员：持有工具面，真正动手 | 声明的工具面与父可见集求交（`deny` 优先，对齐 §3.18 拍板 ③「声明不能放大宿主策略」），被挡项进诊断 |
+| **Auditor（审计）** | 角色位 `auditor` + `agent.Auditor`（既有审计门） | ① `auditor` 成员的工具面**必须为空**（审计不动手，动手就不是审计）；② 成员声明的 `Trust` 只能**收窄**审计门（求交 + 诊断，不能放大）；③ 成员 `Trust` 必须 ⊆ 自己的工具面（信任一个自己拿不到的工具 = 声明自相矛盾）；④ **事实按「产生该结果的轮次的角色」独立判定**（`session.DeriveTaskStateScoped`）——A 成员的结果不能借用 B 成员的信任名单（NFR-5「对每个成员独立生效」） |
+
+`agent.Auditor` 此前**没有消费者**（`grep` 全仓：只有定义与测试）——D2 把它接到装配层（`Config.Auditor`，nil = 默认白名单门），并给出 `Agent.TaskState(sess)` 这个可复算的出口。这是 D2 最实的一步：三权分离若只写在文档里，审计仍是一句口号。
+
+#### MoS SDK 侧设计
+
+| 接缝 | 形态 | 约束 |
+| --- | --- | --- |
+| 包 | 新建 `agent/router`（PRD 指名包名） | 治理规则 ①：包名来自 FR-D1 原文 |
+| 成员与路由 | `router.Config{Members, Fallback, Classifier}` → `*Router`；`Member{Name, Role, Description, Instructions, Tools, Keywords, Trust}`；`Router.Decide(ctx, history, input) Decision` | 装配期固定（不做运行期热改成员表）；`Decide` 纯函数式（除分类器外无副作用），同样的输入同样结果 |
+| 分类器 | `router.Classifier` 接口 + `router.NewLLMClassifier(model, members)`（提示模型输出 `{"route":"name"}`，剥围栏，未识别返回空串） | **默认不装**（nil = 只有规则 + fallback）：每轮多一次模型调用是宿主的选择，不是框架的默认 |
+| 决策落日志 | `session.RouteEvent{Name, Role, Source, Rule, Detail}` + `Event.Route`，写在 `turn/start` 上 | **只增字段不加事件类型**（治理规则 ②）：`EventKind` 闭集仍是 11 种，append-only（旧日志 `route` 缺省为空 = 未装路由器） |
+| 运行期差异 | 每轮由装配层把 `rt.SystemPrompt`（追加成员职责说明）与 `rt.Tools`（换成成员工具面视图）写进 `RunContext` **副本** | `RunContext` 仍是「装配期决定、运行期只读」——运行期变化的**决策**进日志（`rt.Route` 只是把决策交给驱动落库的传递位，同 `Resume` ／ `PriorApproval`）；**不改模型**（模型分级路由是 FR-E3，两项 FR 不抢同一处接缝） |
+| 续跑 | `rt.Resume != nil` 时**不重新路由**：那一轮的 route 已在日志里，重算会让同一轮出现两个路由决策 | — |
+| 审计 | `Config.Auditor`（nil = `agent.NewDefaultAuditor()`）；`Agent.TaskState(sess)` 用 `DeriveTaskStateScoped` 复算 | 空名单 = 全不信任（fail-closed，既有语义） |
+| 快照 | `Describe()` 增「路由」段：成员表（名 ／ 角色 ／ 工具面大小 ／ 关键词数）、fallback、分类器有无、被收窄的信任声明、被挡掉的工具声明 | 「装了什么／没装什么」都要写（`Describe()` 既有口径） |
+
+#### 切片顺序与验收门
+
+| 片 | 内容 | 验收 |
+| --- | --- | --- |
+| **S10.2-0** ✅ | 本节分析 + 一页说明 `docs/s10.2-routing.md`（含「旧形态不可移植」的决策记录） | 本节落文档；取舍有代价；引用可核对 |
+| **S10.2-A** ✅ | `agent/router` 纯逻辑包：`Member` ／ `Role` ／ `Config` ／ `Router.Decide` ／ `New`（装配期校验）／ `Resolve`（工具面求交）／ `TrustScope`（审计信任收窄）+ `Classifier` 与 LLM 实现 | 单测：规则先命中；大小写不敏感；声明序优先；规则未命中 → 分类器；分类器报错／未知名 → fallback 且带原因；重名／空名／未知角色／未知 fallback／`auditor` 带工具／`Trust` ⊄ `Tools` → 装配期报错；`Resolve` 被挡项出诊断——`agent/router/router_test.go`、`classify_test.go` |
+| **S10.2-B** ✅ | `session.RouteEvent` + `Event.Route`（`turn/start` 载荷）+ `DeriveTaskStateScoped`（按轮次角色独立判事实） | 单测：`turn/start` 带 route 后读回；旧日志（无 route）派生结果不变（append-only 兼容）；A 成员结果不沾 B 成员信任名单——`session/router_route_test.go` |
+| **S10.2-C** ✅ | `driver.RunContext.Route` + `react` 把决策写进 `turn/start` | 单测：带 `Route` 跑一轮 → `turn/start.route` 逐字落库；不带 → 事件与旧行为一致（零开销）；续跑不新开 `turn/start`——`react/route_test.go` |
+| **S10.2-D** ✅ | 装配层：`Config.Router` ／ `Config.Auditor`、每轮路由 + 成员运行期差异（提示词追加 ／ 工具面视图）、`Describe()` 同步、`Agent.TaskState` | 单测：规则命中 → 成员的提示词与工具面生效；分类器失败 → fallback 且日志有原因；`Describe()` 报告没生效的声明；`TaskState` 按成员判事实——`mos_router_test.go` |
+| **S10.2-E** ✅ | 文档同步（ARCHITECTURE ／ platform-contract ／ README）+ 可跑示例 `examples/router` | 三处状态同步；示例能跑（规则命中／兜底两条路径都走一遍） |
+
+#### 自创点与风险登记
+
+| 自创点 | 理由 | 风险 | 缓解 |
+| --- | --- | --- | --- |
+| 框架层意图路由（两家都没有） | 模型点名派发时，「为什么选它」不进日志 → PRD 要的「确定性可审计」无从谈起 | 规则表写歪 → 静默永远走 fallback（宿主以为路由生效了） | 装配期校验 + `Describe()` 暴露成员表 + 决策必带 `source`；`source=fallback` 的轮次在日志里可查，能发现规则空转 |
+| `turn/start.route` 字段 | 决策必须可回放（PRD 验收） | 日志契约变化 | 只增可选字段（缺省不下发）；`platform-contract` 同步；旧日志照读 |
+| 角色位 `manager` ／ `executor` ／ `auditor` | D2 要能被校验，不能只是文档措辞 | 宿主可能声明了 `manager` 却没有派发手段（假能力） | 登记为「不做硬校验」（见下表）：工具面语义由宿主定义，框架硬编码 `subagent__` 前缀等于把 D3 的命名钉进 D1 |
+| `Trust` 收窄（成员声明 ⊆ 审计门） | 对齐 §3.18 拍板 ③（声明不能放大宿主策略） | 宿主声明了却没生效（被审计门挡掉） | 求交 + 诊断进 `Describe()`；不静默丢 |
+
+#### 明确不做（附理由）
+
+| 项 | 理由 |
+| --- | --- |
+| 移植 `HybridRouter` + 四驱动 + `planner.Classifier` | 当前树只有 react；三驱动属 PRD S4a 的「逐个回填」，不在 D1（见 §0） |
+| 路由到**模型** | FR-E3「模型分级路由」的地盘；同一处接缝做两件事，两项 FR 会互相改坏 |
+| 「批评者-审查者」拓扑 | PRD 明写「后演进」；它需要**第二类循环**（审查循环）＝新驱动，超出 D1/D2 范围，且没有消费者 |
+| 成员运行在**独立子会话** | 已由 D3 的 `subagent__*` 提供（按名派发、工具面收窄、审计不变式）。D1 的成员是**同会话的角色化**（换职责与工具面，不换会话）——两种派发各司其职，不重复实现 |
+| 运行期热改成员表 | 对齐技能／子代理的既有纪律（装配期固定，保确定性）；要换就重建 Agent |
+| `manager` 必须有派发工具（硬校验） | 框架判断不了宿主工具面的语义；硬编码 `subagent__` 前缀会把 D3 的命名钉进 D1（耦合而非校验） |
+| 分类器输出自由文本再由框架解释 | 路由决策必须枚举化（`source` + 成员名）；自由文本无法校验一致性 |
+| 意图路由的 Golden 评估集 | 归 M4 ／ FR-E4（与 §3.19 同口径：本节交付可统计标记，不交付评估体系） |
 
 ## 4. 治理规则（防再膨胀）
 

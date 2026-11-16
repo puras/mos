@@ -71,12 +71,36 @@ type Fact struct {
 // 的只读工具可信；变更类工具（shell / write）的输出是"未核实声明"，
 // 要进状态需先用只读工具二次取证。
 func DeriveTaskState(events []Event, trusted func(toolName string) bool) *TaskState {
+	return DeriveTaskStateScoped(events, func(_ string, toolName string) bool {
+		return trusted != nil && trusted(toolName)
+	})
+}
+
+// DeriveTaskStateScoped 是 DeriveTaskState 的「按成员判定」版本（FR-D2
+// 三权分离）。
+//
+// 审计不变式对**每个成员独立生效**（NFR-5）：三权分离后同一会话里能执行工具
+// 的成员不止一个，一律用同一份信任名单就错了——成员 A 的信任范围不该把成员
+// B 的输出升格为事实（否则一个宽松成员的声明就把整个编排的审计口径拉平了）。
+//
+// route 是该 tool/result 所属轮次的 turn/start.route.name（空 = 未装路由器
+// 或主循环本体），由 trusted 自行决定空值怎么办：完全不懂路由的宿主直接用
+// DeriveTaskState 即可，行为与旧版逐字相同。
+func DeriveTaskStateScoped(events []Event, trusted func(route, toolName string) bool) *TaskState {
 	st := &TaskState{}
 	// CallID → 工具名：tool/result 只带 CallID，名字在同 turn 更早的 tool/call 里。
 	byCall := make(map[string]string)
+	// turn → 成员名：由该轮的 turn/start 决定（续跑也在此列：氛围日志里有它）。
+	routeOf := make(map[int]string)
 	for i := range events {
 		ev := &events[i]
 		switch ev.Kind {
+		case EventTurnStart:
+			if ev.Route != nil {
+				routeOf[ev.Turn] = ev.Route.Name
+			} else {
+				routeOf[ev.Turn] = ""
+			}
 		case EventToolCall:
 			if ev.ToolCall != nil {
 				byCall[ev.ToolCall.ID] = ev.ToolCall.Name
@@ -93,7 +117,7 @@ func DeriveTaskState(events []Event, trusted func(toolName string) bool) *TaskSt
 				continue // 失败结果不是事实
 			}
 			name := byCall[r.CallID]
-			if name == "" || trusted == nil || !trusted(name) {
+			if name == "" || trusted == nil || !trusted(routeOf[ev.Turn], name) {
 				continue // 来源不明的回填、未经审计门信任的工具：不进状态
 			}
 			st.addFact(Fact{
@@ -111,7 +135,12 @@ func DeriveTaskState(events []Event, trusted func(toolName string) bool) *TaskSt
 //
 //   - 只有用户输入、还没发生过任何事 → pending；
 //   - 最近一次收尾是 completed → completed；
-//   - 其余（末轮开着 / 出错 / 被终止 / 被中断）→ running，都不算完成。
+//   - 其余（末轮开着 / 出错 / 被终止 / 被中断 / 被取消 / 触顶）→ running，
+//     都不算完成。
+//
+// **触顶（max-tokens）不算完成**：正文可能被切开，把它记成 completed 就是
+// 把失败记成成功（与 FR-D9 的 sticky 收尾一致）；好的那一轮后面还会开新的，
+// 届时状态自然变成 completed。
 func deriveStatus(events []Event) TaskStatus {
 	active := false // 除用户输入外发生过任何事（模型输出、工具、审批、收尾）
 	ended, ok := false, false
@@ -134,7 +163,7 @@ func deriveStatus(events []Event) TaskStatus {
 		case EventTurnEnd:
 			active = true
 			if ev.Turn >= lastTurn {
-				ended, ok = true, ev.Reason == "completed"
+				ended, ok = true, ev.Reason == ReasonCompleted
 			}
 		}
 	}

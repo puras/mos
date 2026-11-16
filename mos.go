@@ -46,6 +46,7 @@ import (
 	"github.com/puras/mos/agent/hook"
 	"github.com/puras/mos/agent/policy"
 	"github.com/puras/mos/agent/prompt"
+	"github.com/puras/mos/agent/router"
 	"github.com/puras/mos/agent/skill"
 	"github.com/puras/mos/agent/subagent"
 	"github.com/puras/mos/filesystem"
@@ -177,6 +178,22 @@ type Config struct {
 	// 进 Describe() 快照，不静默丢。**声明了宿主目录里没有的模型**则装配
 	// 失败（假能力，fail-closed）。
 	SubAgents *SubAgentConfig
+	// Router 是 Coordinator 路由与角色成员表（FR-D1 + FR-D2；nil = 不装路由）。
+	//
+	// 装了它：每轮先按规则硬路由、分类器兜底、再 fallback 选一个**成员**
+	//（职责说明 + 工具面 + 审计信任范围各不相同），决策可回放地写进
+	// `turn/start.route`。角色位（manager / executor / auditor）把三权分离
+	// 变成可校验的声明，而不是文档里的措词。
+	//
+	// nil = 不装路由：每轮都由主循环本体处理，事件与旧版逐字一致（零开销）。
+	Router *RouterConfig
+	// Auditor 是审计门（FR-D2）：裁定某工具的输出能否作为已验证事实进
+	// TaskState（见 a.TaskState）。
+	//
+	// nil = 框架默认的只读白名单门（current_time / read / grep / glob / ls）；
+	// **空名单 = 全不信任**（fail-closed）。成员的 Trust 声明只能在这个门
+	// 之上**收窄**，不能放大（声明不能放大宿主策略）。
+	Auditor agent.Auditor
 	// WorkDir 是工作目录：文件工具的沙箱根、截断落盘目录的父目录。空 = 当前目录。
 	WorkDir string
 	// ContextWindow 是模型上下文窗口（token）。0 = 默认 128K；确切窗口更小的
@@ -265,6 +282,17 @@ type Agent struct {
 	subagents *subagent.Catalog
 	// subagentSeq 是子会话序号（派生可辨认的子会话 id）。
 	subagentSeq atomic.Uint64
+
+	// router 是路由器（nil = 未装路由；FR-D1 / FR-D2）。
+	router *router.Router
+	// auditor 是审计门（nil 时 New 会装默认只读白名单门）。
+	auditor agent.Auditor
+	// auditorSet 标记宿主给了自定义审计门（Describe 快照用）。
+	auditorSet bool
+	// memberTrust 是各成员的有效审计信任范围（声明 ∩ 审计门；未声明 = 无此项）。
+	memberTrust map[string]map[string]bool
+	// routeWarnings 是路由装配期的诊断（被挡掉的工具声明 / 被收窄的信任声明）。
+	routeWarnings []string
 
 	// mcp 是 MCP 编排器（nil = 没装 MCP 这个能力）。
 	mcp *mcp.Manager
@@ -764,6 +792,11 @@ func New(cfg Config) (*Agent, error) {
 	// 会静默丢掉守卫，只剩可见性生效，于是"模型看不见"与"调不动"脱节
 	// （点名调用照样执行）。放在这里，与热替换 SetPolicy 走同一条路。
 	a.SetPolicy(cfg.Policy)
+	// 路由与角色成员表（FR-D1 + FR-D2）：放在 SetPolicy **之后**——成员工具面
+	// 要与已生效的可见性求交（声明不能放大宿主策略）。
+	if err := a.wireRouter(&cfg); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 
@@ -826,6 +859,9 @@ func (a *Agent) run(ctx context.Context, sess *session.Session, input string) (s
 	// 审批先验（FR-G3 / S9.1）：同一轮同一次调用上已有人批过、且那次调用
 	// 还悬空 → 复用决定，不再问人（否则每次恢复都要重新问一遍）。
 	rt.PriorApproval = approvalPrior(sess)
+	// 路由（FR-D1）：本轮派给谁、凭什么——决策由装配层算，驱动只负责把它
+	// 落进 turn/start。续跑不重算（那一轮的决策已在日志里）。
+	a.applyRoute(ctx, &rt, sess, input)
 	return a.driver.Run(ctx, &rt, sess, input)
 }
 
@@ -1265,6 +1301,8 @@ func (a *Agent) Describe() string {
 			}
 		}
 	}
+	// 路由 / 角色位 / 审计门（FR-D1 + FR-D2）：装了什么、没装什么、声明没生效的。
+	b.WriteString(a.describeRouter())
 	// MCP：装了什么 + 没装什么（连不上的服务器、换代失败都要写出来）。
 	switch {
 	case a.mcp == nil:

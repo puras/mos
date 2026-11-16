@@ -47,7 +47,7 @@ func (d *Driver) resumeCalls(ctx context.Context, rt *driver.RunContext, sess *s
 	for _, oc := range outcomes {
 		if _, err := sess.Append(session.Event{
 			Kind: session.EventToolResult, Turn: turn,
-			ToolResult: &session.ToolResult{CallID: oc.Call.ID, Content: oc.Content, IsError: oc.IsError},
+			ToolResult: &session.ToolResult{CallID: oc.Call.ID, Content: oc.Content, IsError: oc.IsError, Code: string(oc.Code)},
 		}); err != nil {
 			return err
 		}

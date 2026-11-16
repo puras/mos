@@ -183,7 +183,7 @@ func Restore(id string, p Persistence) (*Session, error) {
 		s.events = append(s.events, ev)
 	}
 	if s.repairOrphanTurn() {
-		ev := Event{Seq: s.seq + 1, Kind: EventTurnEnd, Reason: "interrupted", Time: time.Now()}
+		ev := Event{Seq: s.seq + 1, Kind: EventTurnEnd, Reason: ReasonInterrupted, Time: time.Now()}
 		s.seq = ev.Seq
 		s.events = append(s.events, ev)
 	}
