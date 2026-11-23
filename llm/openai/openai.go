@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	pkgopenai "github.com/puras/moproto/protocol/openai"
@@ -31,9 +32,23 @@ type Chat struct {
 	baseURL string
 	model   string
 	hc      *transport.Client
+	// maxTokens 是宿主显式配置的输出上限（cfg["max_tokens"]；0 = 不设，
+	// 交给服务端自己的默认）。
+	//
+	// 为什么要有：输出上限是**宿主的决定**（长任务要多少 token、
+	// 要不要为省成本卡一道），协议层不替宿主猜——之前这个键被忽略，
+	// 宿主配了等于没配。
+	maxTokens int
+	// reasoningEffort 是宿主显式配置的推理投入档（cfg["reasoning_effort"]：
+	// low / medium / high；空 = 不设这个参数，由服务端默认）。
+	//
+	// 为什么要有：推理模型的思考量直接决定单轮时延（实测每轮 5.5s 的
+	// 95% 是思考生成时间），「少想一点」是宿主能给模型的最有效的一档。
+	reasoningEffort string
 }
 
-// New 根据配置创建 Chat，支持键：api_key / base_url / model / http_timeout。
+// New 根据配置创建 Chat，支持键：api_key / base_url / model / max_tokens /
+// reasoning_effort / http_timeout。
 // http_timeout 为 Go duration 字符串（如 "60s"、"2m"），设置单次请求超时；
 // 为空时每次请求经 httpx seam 解析客户端（无硬超时，依赖调用方 ctx 取消）。
 // api_key 可空（本地 Ollama 等无鉴权端点）。
@@ -46,10 +61,26 @@ func New(cfg llm.Config) (llm.ChatModel, error) {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	maxTokens := 0
+	if v := cfg["max_tokens"]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("openai: invalid config \"max_tokens\": %q", v)
+		}
+		maxTokens = n
+	}
+	effort := strings.TrimSpace(cfg["reasoning_effort"])
+	switch effort {
+	case "", "low", "medium", "high":
+	default:
+		return nil, fmt.Errorf("openai: invalid config \"reasoning_effort\": %q (可用：low / medium / high)", effort)
+	}
 	p := &Chat{
-		apiKey:  cfg["api_key"],
-		baseURL: baseURL,
-		model:   model,
+		apiKey:          cfg["api_key"],
+		baseURL:         baseURL,
+		model:           model,
+		maxTokens:       maxTokens,
+		reasoningEffort: effort,
 	}
 	hc, err := transport.New(transport.Config{
 		Endpoint:    func(bool) string { return p.baseURL + "/chat/completions" },
@@ -123,6 +154,10 @@ func (p *Chat) buildRequest(req *llm.Request, stream bool) *pkgopenai.OpenAIChat
 	if req.MaxTokens != nil {
 		v := int64(*req.MaxTokens)
 		cr.MaxTokens = &v
+	} else if p.maxTokens > 0 {
+		// 宿主显式配置的输出上限（cfg["max_tokens"]）：请求没带就用它。
+		v := int64(p.maxTokens)
+		cr.MaxTokens = &v
 	}
 	if stream {
 		// 请求流式场景附带 token 用量（OpenAI stream_options.include_usage）。
@@ -133,6 +168,9 @@ func (p *Chat) buildRequest(req *llm.Request, stream bool) *pkgopenai.OpenAIChat
 	}
 	if req.ReasoningEffort != nil {
 		cr.ReasoningEffort = pkgopenai.OpenAIReasoningEffort(*req.ReasoningEffort)
+	} else if p.reasoningEffort != "" {
+		// 宿主显式配置的推理投入档（cfg["reasoning_effort"]）。
+		cr.ReasoningEffort = pkgopenai.OpenAIReasoningEffort(p.reasoningEffort)
 	}
 	if req.ResponseFormat != nil {
 		cr.ResponseFormat = toOpenAIResponseFormat(req.ResponseFormat)

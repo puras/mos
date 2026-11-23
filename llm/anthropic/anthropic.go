@@ -53,9 +53,13 @@ type Chat struct {
 	// explicitMaxTokens 标记宿主显式配置过 max_tokens：此时不参与自适应
 	// 降档——显式值是宿主的决定，配置错了就该大声失败而不是悄悄改。
 	explicitMaxTokens bool
+	// reasoningEffort 是宿主显式配置的推理投入档（cfg["reasoning_effort"]：
+	// low / medium / high；空 = 不开 extended thinking）。
+	reasoningEffort string
 }
 
-// New 根据配置创建 Chat，支持键：api_key / base_url / model / max_tokens / http_timeout。
+// New 根据配置创建 Chat，支持键：api_key / base_url / model / max_tokens /
+// reasoning_effort / http_timeout。
 // http_timeout 为 Go duration 字符串（如 "60s"）；为空时每次请求经 httpx seam
 // 解析客户端（无硬超时，依赖调用方 ctx 取消）。
 func New(cfg llm.Config) (llm.ChatModel, error) {
@@ -80,7 +84,13 @@ func New(cfg llm.Config) (llm.ChatModel, error) {
 		}
 		maxTokens, explicit = n, true
 	}
-	p := &Chat{apiKey: apiKey, baseURL: baseURL, model: model, maxTokens: maxTokens, explicitMaxTokens: explicit}
+	effort := strings.TrimSpace(cfg["reasoning_effort"])
+	switch effort {
+	case "", "low", "medium", "high":
+	default:
+		return nil, fmt.Errorf("anthropic: invalid config \"reasoning_effort\": %q (可用：low / medium / high)", effort)
+	}
+	p := &Chat{apiKey: apiKey, baseURL: baseURL, model: model, maxTokens: maxTokens, explicitMaxTokens: explicit, reasoningEffort: effort}
 	hc, err := transport.New(transport.Config{
 		Endpoint:    func(bool) string { return p.endpoint() },
 		AuthHeaders: map[string]string{"x-api-key": apiKey, "anthropic-version": apiVersion},
@@ -191,7 +201,16 @@ func (p *Chat) buildRequest(req *llm.Request, stream bool) *pkganthropic.Anthrop
 	}
 	// ReasoningEffort → extended thinking（enabled + budget_tokens）。
 	// budget 约束 ≥1024 且 < max_tokens，上限不足时提升。
-	if effort := req.ReasoningEffort; effort != nil {
+	//
+	// 宿主显式配置的档（cfg["reasoning_effort"]）在请求没带时兜底：
+	// 「少想一点」是宿主能给推理模型的最有效的一档（实测单轮时延的 95%
+	// 是思考生成时间）。
+	effort := req.ReasoningEffort
+	if effort == nil && p.reasoningEffort != "" {
+		e := p.reasoningEffort
+		effort = &e
+	}
+	if effort != nil {
 		budget := thinkingBudget(*effort)
 		ar.Thinking = pkganthropic.AnthropicThinkingConfigEnabled{
 			Type:         pkganthropic.AnthropicThinkingConfigEnabledTypeEnabled,
