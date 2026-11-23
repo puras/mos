@@ -604,11 +604,16 @@ func appendAssistant(sess *session.Session, turn int, action planner.Action) err
 // 摘要失败怎么办由 rt.CompactionFailurePolicy 定（默认 fail-closed：终止
 // 本轮；选 driver.CompactionSkipAndContinue 则记一条提示、跳过压缩、
 // 本轮继续——上下文可能已超预算，风险由宿主自担）。
-func maybeCompact(ctx context.Context, rt *driver.RunContext, sess *session.Session, turn int) error {
+func maybeCompact(ctx context.Context, rt *driver.RunContext, sess *session.Session, turn int, toolTokens int) error {
 	if rt.Compactor == nil {
 		return nil
 	}
-	contextTokens := sess.ContextTokens() + session.EstimateTokens(rt.SystemPrompt)
+	// 触发口径 = 对话投影 + 静态引导词 + **工具声明**。
+	//
+	// 工具声明每轮都随请求重发，它占着上下文却不在 sess.ContextTokens()
+	// 的估算里 → 不算它，触发线就比真实请求窄 1–3k token（reserve 本来
+	// 是给「工具声明 + 响应」留的）。
+	contextTokens := sess.ContextTokens() + session.EstimateTokens(rt.SystemPrompt) + toolTokens
 	if !rt.Compactor.ShouldCompact(contextTokens) {
 		return nil
 	}
@@ -680,7 +685,10 @@ func maybeCompact(ctx context.Context, rt *driver.RunContext, sess *session.Sess
 // 更难懂（宿主可用 rt.CompactionFailurePolicy 改成"跳过压缩继续"）。两者均
 // 零开销降级（Compactor / Hooks 为 nil 时与未注入一致）。
 func decide(ctx context.Context, rt *driver.RunContext, sess *session.Session, turn int, defs []llm.Tool) (planner.Action, error) {
-	if err := maybeCompact(ctx, rt, sess, turn); err != nil {
+	// 工具声明的体积：声明每轮都随请求重发（deferred 工具激活后清单会变，
+	// 所以每轮现算——几十微秒，相对一次模型调用可忽略）。
+	toolTokens := llm.EstimateToolTokens(defs)
+	if err := maybeCompact(ctx, rt, sess, turn, toolTokens); err != nil {
 		return planner.Action{}, err
 	}
 	history := rt.History(sess)

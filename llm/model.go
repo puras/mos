@@ -76,6 +76,30 @@ type Tool struct {
 	Parameters  any    `json:"parameters"` // JSON Schema 对象（map[string]any 或结构体）
 }
 
+// EstimateToolTokens 估算**工具声明**的 token 数（名字 + 描述 + JSON schema）。
+//
+// 为什么要有：工具声明**每轮都随请求重发**，它占着上下文；但会话侧的
+// 上下文估算（session.ContextTokens）只算对话投影，不算声明——于是按那个
+// 口径定的压缩触发线，比真实请求窄 1–3k token（实测 mos-web 装 7 个内置
+// 工具 ≈ 1228 token；装上 shell / grant_access / ask_user 更多）。而 reserve
+// 本来是要给「工具声明 + 响应」留的，声明把其中一块吃掉了。
+//
+// 口径与 session.EstimateTokens 同款（chars/4，保守高估）：schema 是
+// JSON/英文，chars/4 相当贴。
+func EstimateToolTokens(defs []Tool) int {
+	n := 0
+	for _, d := range defs {
+		n += len(d.Name) + len(d.Description)
+		if b, err := json.Marshal(d.Parameters); err == nil {
+			n += len(b)
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return (n + 3) / 4
+}
+
 // Usage 表示一次请求的 token 用量。
 //
 // **口径提醒**：PromptTokens 是**协议原始值**——OpenAI/Gemini 的 prompt 含
