@@ -172,3 +172,45 @@ func TestShellUsesHostTimeoutWhenModelOmitsIt(t *testing.T) {
 		t.Fatalf("应按宿主超时终止, 实际 %v", d)
 	}
 }
+
+// heredoc 在沙箱里写不出临时文件时，回执要补一条可执行的出路。
+//
+// 现场（2026-11-20）：macOS 的 /bin/sh 把 heredoc 临时文件建在当前目录，
+// `cd ~/.mos-web/sessions && python3 - <<EOF` 两次撞墙，每次白烧一轮。
+func TestShellHeredocBlockedGetsHint(t *testing.T) {
+	// 用假 Runner 直接造出那句报错（真跑需要沙箱 + macOS，跨平台测试不该依赖它）。
+	s := NewShell(stubRunner{res: sandbox.Result{
+		Output:   "/bin/sh: cannot create temp file for here document: Operation not permitted\n",
+		ExitCode: 2,
+	}})
+	out, err := s.Execute(context.Background(), []byte(`{"command":"python3 - <<'PY'"}`))
+	if err != nil {
+		t.Fatalf("shell: %v", err)
+	}
+	text := out.(map[string]any)["output"].(string)
+	if !strings.Contains(text, "heredoc") || !strings.Contains(text, "当前目录") {
+		t.Fatalf("应补出路提示: %q", text)
+	}
+	if !strings.Contains(text, "[exit code: 2]") {
+		t.Fatalf("退出码标记不能丢: %q", text)
+	}
+}
+
+// 正常输出不追加任何东西（提示只在命中那句话时出现）。
+func TestShellNoHintOnNormalOutput(t *testing.T) {
+	s := NewShell(stubRunner{res: sandbox.Result{Output: "hello\n", ExitCode: 0}})
+	out, err := s.Execute(context.Background(), []byte(`{"command":"echo hello"}`))
+	if err != nil {
+		t.Fatalf("shell: %v", err)
+	}
+	if got := out.(map[string]any)["output"].(string); got != "hello\n" {
+		t.Fatalf("输出被改写: %q", got)
+	}
+}
+
+// stubRunner 是返回固定结果的 Runner（测试用）。
+type stubRunner struct{ res sandbox.Result }
+
+func (r stubRunner) Run(context.Context, sandbox.Request) (sandbox.Result, error) {
+	return r.res, nil
+}

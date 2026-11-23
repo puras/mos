@@ -117,9 +117,35 @@ func (s *Shell) Execute(ctx context.Context, args json.RawMessage) (any, error) 
 		// 为什么这么分：把非零退出当失败，模型就得自己写 hack 绕开（实测：它
 		// 会拼 `; echo "exit=$?"` 让整条命令以 0 退出，把失败塞进输出里），
 		// 而"命令失败了"本来就该是**事实**、由模型自己判断要不要重试。
-		out["output"] = exitMarker(res.Output, res.ExitCode)
+		out["output"] = exitMarker(withHeredocHint(res.Output), res.ExitCode)
+		return out, nil
 	}
+	out["output"] = withHeredocHint(res.Output)
 	return out, nil
+}
+
+// heredocBlocked 是「沙箱里 heredoc 写不出临时文件」的报错片段。
+//
+// macOS 的 /bin/sh（bash 3.2）把 heredoc 的临时文件建在**当前目录**，而不是
+// $TMPDIR——沙箱只允许在写根（会话的项目目录）里写，所以 `cd` 到别的目录再
+// `python3 - <<EOF` 必然失败。现场：一次排查里同一面墙撞了两次，每次都白烧一轮。
+const heredocBlocked = "cannot create temp file for here document"
+
+// withHeredocHint 在命中上述失败时补一条可执行的出路。
+//
+// 为什么不直接修沙箱：临时文件落在哪由 shell 决定，宿主改不了（TMPDIR 早就
+// 指向项目内了，bash 3.2 不认）。给模型一句「别这么写」比让它反复撞墙便宜。
+func withHeredocHint(output string) string {
+	if !strings.Contains(output, heredocBlocked) {
+		return output
+	}
+	hint := "提示：沙箱里 heredoc 的临时文件落在**当前目录**，而可写目录只有会话的项目目录。" +
+		"把脚本写到项目里再执行（如 `.tmp/x.py` 后 `python3 .tmp/x.py`），或留在项目目录内执行；" +
+		"也可以改用 `python3 -c '…'` 这种不落临时文件的写法。"
+	if !strings.HasSuffix(output, "\n") {
+		output += "\n"
+	}
+	return output + hint
 }
 
 // exitMarker 在输出末尾补上退出码标记（DSH 对位）。
