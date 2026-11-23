@@ -314,3 +314,120 @@ func asPathDenied(err error, out **filesystem.PathDeniedError) bool {
 	}
 	return ok
 }
+
+// grep 的 context：命中行前后各带 N 行，上下文行用 "-" 分隔、不占命中预算。
+//
+// 为什么要它：没有 context 时，模型只能「grep 定位 → read 看上下文」两轮往返
+// （实测一次排查里 70 次 grep 之后跟了 69 次 read）。
+func TestGrepContextLines(t *testing.T) {
+	root, fsys := jail(t)
+	mustWrite(t, filepath.Join(root, "a.go"),
+		"line1\nline2\nline3 TARGET\nline4\nline5\n")
+
+	out, err := NewGrep(fsys).Execute(context.Background(), []byte(`{"pattern":"TARGET","context":1}`))
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	m := out.(map[string]any)
+	matches := m["matches"].([]string)
+	if len(matches) != 3 {
+		t.Fatalf("应带前后各一行上下文, got %d: %v", len(matches), matches)
+	}
+	if !strings.Contains(matches[1], "a.go:3:line3 TARGET") {
+		t.Fatalf("命中行格式应为 path:行号:内容, got %q", matches[1])
+	}
+	if !strings.Contains(matches[0], "a.go-2-line2") || !strings.Contains(matches[2], "a.go-4-line4") {
+		t.Fatalf("上下文行格式应为 path-行号-内容, got %v", matches)
+	}
+	if m["count"].(int) != 1 {
+		t.Fatalf("count 只数命中行（不含上下文）, got %v", m["count"])
+	}
+}
+
+// 上下文不超过文件头尾；相邻命中的上下文不重复输出。
+func TestGrepContextNoDuplicates(t *testing.T) {
+	root, fsys := jail(t)
+	mustWrite(t, filepath.Join(root, "a.txt"), "HIT one\nmiddle\nHIT two\n")
+
+	out, err := NewGrep(fsys).Execute(context.Background(), []byte(`{"pattern":"HIT","context":2}`))
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	matches := out.(map[string]any)["matches"].([]string)
+	seen := map[string]bool{}
+	for _, ln := range matches {
+		if seen[ln] {
+			t.Fatalf("同一行被吐了两次: %v", matches)
+		}
+		seen[ln] = true
+	}
+	if len(matches) != 3 {
+		t.Fatalf("两行命中 + 一行中间，共 3 行, got %d: %v", len(matches), matches)
+	}
+}
+
+// 超长行按 500 字符截断（grep 是定位，正文交给 read）。
+func TestGrepTruncatesLongLines(t *testing.T) {
+	root, fsys := jail(t)
+	long := strings.Repeat("x", maxGrepLineChars+200) + "TAIL"
+	mustWrite(t, filepath.Join(root, "a.txt"), "TARGET "+long+"\n")
+
+	out, err := NewGrep(fsys).Execute(context.Background(), []byte(`{"pattern":"TARGET"}`))
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	line := out.(map[string]any)["matches"].([]string)[0]
+	if strings.Contains(line, "TAIL") {
+		t.Fatal("超长行应被截断（不应包含行尾内容）")
+	}
+	if !strings.Contains(line, "truncated") {
+		t.Fatalf("截断应有标记: %q", line[:80])
+	}
+}
+
+// 截断时回执带一条可执行的 hint（让模型收窄范围，而不是原样重来）。
+func TestGrepTruncatedCarriesHint(t *testing.T) {
+	root, fsys := jail(t)
+	for i := 0; i < 5; i++ {
+		mustWrite(t, filepath.Join(root, "a"+string(rune('0'+i))+".txt"), "TARGET\n")
+	}
+	out, err := NewGrep(fsys).Execute(context.Background(), []byte(`{"pattern":"TARGET","limit":2}`))
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	m := out.(map[string]any)
+	if m["truncated"] != true {
+		t.Fatalf("应标 truncated: %+v", m)
+	}
+	hint, _ := m["hint"].(string)
+	if !strings.Contains(hint, "收窄") {
+		t.Fatalf("应给出可执行的提示: %q", hint)
+	}
+}
+
+// limit 数的是**命中行**：带上下文时，附赠的上下文行不该顶掉命中。
+func TestGrepLimitCountsHitsNotContext(t *testing.T) {
+	root, fsys := jail(t)
+	var b strings.Builder
+	for i := 0; i < 6; i++ {
+		b.WriteString("filler\n")
+		b.WriteString("TARGET\n")
+	}
+	mustWrite(t, filepath.Join(root, "a.txt"), b.String())
+
+	out, err := NewGrep(fsys).Execute(context.Background(), []byte(`{"pattern":"TARGET","context":1,"limit":2}`))
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	m := out.(map[string]any)
+	if got := m["count"].(int); got != 2 {
+		t.Fatalf("count = %d, want 2（limit 是命中数）", got)
+	}
+	if m["truncated"] != true {
+		t.Fatalf("还有更多命中时应标 truncated: %+v", m)
+	}
+	// 2 条命中 + 各自的上下文行。
+	if got := len(m["matches"].([]string)); got < 3 || got > 4 {
+		t.Fatalf("行数 = %d, want 3-4（2 条命中 + 上下文）", got)
+	}
+}

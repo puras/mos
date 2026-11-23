@@ -51,6 +51,19 @@ const (
 	maxSearchFileBytes = 1 << 20
 	// binarySniffBytes 是二进制嗅探的取样字节数（含 NUL 即判为二进制）。
 	binarySniffBytes = 8192
+	// maxGrepContext 是 context 参数的硬上限：再大就不是「看一眼上下文」，
+	// 而是整段读——那是 read 的事（上下文行不该把一次搜索变成一次读文件）。
+	maxGrepContext = 10
+	// maxGrepLines 是一次 grep 最多吐出的**总行数**（含上下文行）。
+	//
+	// limit 数的是命中行；语境最多把结果放大 (1+2*context) 倍——limit=100、
+	// context=10 时不设闸就是 2100 行。这道闸是「一次搜索不撑爆上下文」的保险。
+	maxGrepLines = 400
+	// maxGrepLineChars 是命中行/上下文行的字符上限（对齐 PI 的 500）。
+	//
+	// 比 read 的 maxLineChars 狠得多：grep 是「定位」，正文该用 read 读——
+	// 一行两千字符塞进结果里，换来的只是上下文膨胀。
+	maxGrepLineChars = 500
 )
 
 // skippedDirs 是搜索时**跳过**的目录名（遍历到即 SkipDir）。
@@ -84,8 +97,9 @@ func (Grep) Name() string { return "grep" }
 func (Grep) Description() string {
 	return "按正则搜索文件内容，返回匹配行（格式 path:行号:内容；受工作目录沙箱限制）。" +
 		"参数：pattern=正则表达式（RE2 语法，必填）；path=搜索目录或文件（默认工作目录）；" +
-		"glob=只搜文件名匹配该模式的文件（如 *.go）；limit=最多返回多少条匹配（默认 100）。" +
-		"只读，不改任何文件。先 grep 定位，再用 read 看上下文；" +
+		"glob=只搜文件名匹配该模式的文件（如 *.go）；context=每条命中前后各带几行上下文" +
+		"（0-10；上下文行的格式是 path-行号-内容）；limit=最多返回多少条匹配（默认 100，上下文行不算）。" +
+		"只读，不改任何文件。要看命中附近长什么样就用 context，别 grep 完再 read 一遍；" +
 		"改代码前请先 read 确认当前内容（写前观察门会拦）。"
 }
 
@@ -93,7 +107,8 @@ type grepParams struct {
 	Pattern string `json:"pattern" mos:"desc=正则表达式（RE2 语法），必填"`
 	Path    string `json:"path,omitempty" mos:"desc=搜索目录或文件路径（相对路径以工作目录为锚点），默认工作目录"`
 	Glob    string `json:"glob,omitempty" mos:"desc=只搜文件名匹配该模式的文件，如 *.go"`
-	Limit   int    `json:"limit,omitempty" mos:"desc=最多返回多少条匹配，默认 100"`
+	Context int    `json:"context,omitempty" mos:"desc=每条命中前后各带几行上下文（默认 0，最多 10）"`
+	Limit   int    `json:"limit,omitempty" mos:"desc=最多返回多少条匹配（上下文行不算），默认 100"`
 }
 
 func (Grep) Parameters() any { return &grepParams{} }
@@ -122,6 +137,13 @@ func (g *Grep) Execute(ctx context.Context, args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	limit := clampLimit(p.Limit, defaultGrepLimit, maxGrepLimit)
+	ctxLines := p.Context
+	if ctxLines < 0 {
+		ctxLines = 0
+	}
+	if ctxLines > maxGrepContext {
+		ctxLines = maxGrepContext
+	}
 
 	var filter *globMatcher
 	if p.Glob != "" {
@@ -132,36 +154,50 @@ func (g *Grep) Execute(ctx context.Context, args json.RawMessage) (any, error) {
 	}
 
 	matches := make([]string, 0, 16)
+	hits := 0
 	scanned := 0
 	truncated := false
+
+	// emit 把一次扫描的结果格式化进 matches，并维护两个闸门：
+	//
+	//   - limit 数的是**命中行**（不含上下文行）——上下文是附赠的，不该顶掉
+	//     模型真正要的命中；
+	//   - maxGrepLines 数的是**总行数**——limit=100 / context=10 时不设这道闸
+	//     就是 2100 行，一次搜索能把上下文撑爆。
+	//
+	// 返回 false 表示预算用尽（调用方该停下）。
+	emit := func(display string, lines []matchLine) bool {
+		for _, ln := range lines {
+			if hits >= limit || len(matches) >= maxGrepLines {
+				truncated = true
+				return false
+			}
+			if ln.hit {
+				matches = append(matches, fmt.Sprintf("%s:%d:%s", display, ln.no, ln.text))
+				hits++
+				continue
+			}
+			matches = append(matches, fmt.Sprintf("%s-%d-%s", display, ln.no, ln.text))
+		}
+		return true
+	}
 
 	// 单文件：只搜它自己。
 	if !isDirPath(res.TargetKey) {
 		scanned++
 		if (filter == nil || filter.match(filepath.Base(res.TargetKey))) && !g.excluded(res.TargetKey) {
-			lines, err := scanFile(res.TargetKey, re, limit)
+			lines, err := scanFile(res.TargetKey, re, limit, ctxLines)
 			if err != nil {
 				return nil, err
 			}
-			for _, ln := range lines {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", res.DisplayPath, ln.no, ln.text))
-				if len(matches) >= limit {
-					truncated = true
-					break
-				}
-			}
+			emit(res.DisplayPath, lines)
 		}
-		return map[string]any{
-			"matches":       matches,
-			"count":         len(matches),
-			"truncated":     truncated,
-			"files_scanned": scanned,
-		}, nil
+		return grepResult(matches, hits, truncated, scanned), nil
 	}
 
 	// 目录：逐文件扫。
 	err = walkFiles(res.TargetKey, func(path, rel string) error {
-		if len(matches) >= limit {
+		if len(matches) >= maxGrepLines || hits >= limit {
 			truncated = true
 			return errStopWalk
 		}
@@ -176,12 +212,12 @@ func (g *Grep) Execute(ctx context.Context, args json.RawMessage) (any, error) {
 		if g.excluded(path) {
 			return nil
 		}
-		lines, err := scanFile(path, re, limit-len(matches))
+		lines, err := scanFile(path, re, limit, ctxLines)
 		if err != nil {
 			return nil // 单个文件读不动（权限/编码）：跳过，不中断整次搜索
 		}
-		for _, ln := range lines {
-			matches = append(matches, fmt.Sprintf("%s:%d:%s", path, ln.no, ln.text))
+		if !emit(path, lines) {
+			return errStopWalk
 		}
 		return nil
 	})
@@ -189,15 +225,27 @@ func (g *Grep) Execute(ctx context.Context, args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	// 命中数达到上限即标 truncated：可能还有更多（保守标注，不假装"全找到了"）。
-	if len(matches) >= limit {
+	if hits >= limit || len(matches) >= maxGrepLines {
 		truncated = true
 	}
-	return map[string]any{
+	return grepResult(matches, hits, truncated, scanned), nil
+}
+
+// grepResult 是 grep 的回执（stdout 形状固定：模型与前端都按这几个键读）。
+//
+// count 是**真正的命中数**（不含上下文行）；truncated 时附一条可执行的 hint
+// ——让模型知道下一步该收窄范围，而不是原样重来一遍。
+func grepResult(matches []string, hits int, truncated bool, scanned int) map[string]any {
+	out := map[string]any{
 		"matches":       matches,
-		"count":         len(matches),
+		"count":         hits,
 		"truncated":     truncated,
 		"files_scanned": scanned,
-	}, nil
+	}
+	if truncated {
+		out["hint"] = "命中已达上限：加 glob 或 path 收窄范围，或把 limit 调大；需要上下文就用 context"
+	}
+	return out
 }
 
 // excluded 报告文件是否被宿主策略排除（Exclude 为 nil 时一律不排除）。
@@ -205,17 +253,35 @@ func (g *Grep) excluded(path string) bool {
 	return g != nil && g.Exclude != nil && g.Exclude(path)
 }
 
-// matchLine 是一条匹配：行号（1 起）+ 行文本。
+// matchLine 是一条输出行：行号（1 起）+ 行文本 + 是不是真正的命中。
+//
+// hit=false 的是**上下文行**（context 参数带出来的邻居），输出时用 "-" 分隔
+// （对齐 ripgrep --context 的格式），不占 limit 的命中预算。
 type matchLine struct {
 	no   int
 	text string
+	hit  bool
 }
 
-// scanFile 扫描单个文件的匹配行（最多返回 limit 条）。
+// truncateSearchLine 截断超长的命中/上下文行。
+//
+// 比 read 的 maxLineChars 狠得多：grep 是「定位」，正文该用 read 读——一行
+// 两千字符的日志塞进结果里，换来的只是上下文膨胀（实测一次 grep 曾经把整份
+// 日志的每一行都带出来）。
+func truncateSearchLine(line string) string {
+	runes := []rune(line)
+	if len(runes) <= maxGrepLineChars {
+		return line
+	}
+	return string(runes[:maxGrepLineChars]) + "... (truncated)"
+}
+
+// scanFile 扫描单个文件的匹配行（最多返回 limit 条命中），可在每条命中前后
+// 各带 ctx 行上下文。
 //
 // 只扫文件前 maxSearchFileBytes 字节：大文件只看前缀（少见的超长日志），
-// 命中上限按 limit 收口。返回的每行已去行尾、已按 maxLineChars 截断。
-func scanFile(path string, re *regexp.Regexp, limit int) ([]matchLine, error) {
+// 命中上限按 limit 收口。返回的每行已去行尾、已按 maxGrepLineChars 截断。
+func scanFile(path string, re *regexp.Regexp, limit, ctx int) ([]matchLine, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -239,6 +305,10 @@ func scanFile(path string, re *regexp.Regexp, limit int) ([]matchLine, error) {
 	}
 
 	var out []matchLine
+	var before []matchLine // 最近 ctx 行（还没吐出去的「前文」）
+	hits := 0
+	pendingAfter := 0 // 还要吐几行「后文」
+	lastNo := 0       // 已经吐到第几行（前文与后文可能在重叠处重复）
 	br := bufio.NewReader(f)
 	read := 0
 	for no := 1; ; no++ {
@@ -251,12 +321,37 @@ func scanFile(path string, re *regexp.Regexp, limit int) ([]matchLine, error) {
 			if read > maxSearchFileBytes {
 				break // 只扫前缀
 			}
-			text := strings.TrimRight(line, "\r\n")
-			if re.MatchString(text) {
-				out = append(out, matchLine{no: no, text: truncateLongLine(text)})
-				if len(out) >= limit {
-					break
+			raw := strings.TrimRight(line, "\r\n")
+			// 命中判定用**原文**：截断只影响展示，不能因为它漏掉长行尾部的匹配。
+			isHit := re.MatchString(raw)
+			text := truncateSearchLine(raw)
+			switch {
+			case isHit:
+				for _, b := range before {
+					if b.no > lastNo {
+						out = append(out, b)
+						lastNo = b.no
+					}
 				}
+				if no > lastNo {
+					out = append(out, matchLine{no: no, text: text, hit: true})
+					lastNo = no
+				}
+				hits++
+				pendingAfter = ctx
+			case pendingAfter > 0:
+				out = append(out, matchLine{no: no, text: text})
+				lastNo = no
+				pendingAfter--
+			}
+			if ctx > 0 {
+				before = append(before, matchLine{no: no, text: text})
+				if len(before) > ctx {
+					before = before[1:]
+				}
+			}
+			if hits >= limit || len(out) >= maxGrepLines {
+				break
 			}
 		}
 		if rerr == io.EOF {
