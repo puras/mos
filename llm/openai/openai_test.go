@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -476,5 +477,63 @@ func TestChatStreamWithDoneOnlyIsComplete(t *testing.T) {
 	}
 	if resp.Message.Content != "回答" {
 		t.Fatalf("content = %q", resp.Message.Content)
+	}
+}
+
+// 历史里有参数不是合法 JSON 的 tool call（存量脏数据）时，请求里的 arguments
+// 必须是合法 JSON——否则上游对**此后每次请求**都回 400
+// （"Assistant tool call ... arguments must be valid JSON"）。
+func TestInvalidToolArgsSanitizedInRequest(t *testing.T) {
+	var gotBody string
+	p, srv := newTestModel(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+	defer srv.Close()
+
+	_, err := p.Chat(context.Background(), &llm.Request{
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: "跑一下"},
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "c1", Name: "read", Args: `{"path":"a.go"}`},
+				{ID: "c2", Name: "shell", Args: `{"command":"ls"`}, // 缺 `}`
+			}},
+			{Role: llm.RoleTool, Content: "内容", ToolCallID: "c1"},
+			{Role: llm.RoleTool, Content: "被拒", ToolCallID: "c2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+
+	var body struct {
+		Messages []struct {
+			ToolCalls []struct {
+				ID       string `json:"id"`
+				Function struct {
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(gotBody), &body); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	n := 0
+	for _, m := range body.Messages {
+		for _, tc := range m.ToolCalls {
+			n++
+			if !json.Valid([]byte(tc.Function.Arguments)) {
+				t.Fatalf("arguments 必须合法: %s=%s", tc.ID, tc.Function.Arguments)
+			}
+			if tc.ID == "c2" && tc.Function.Arguments != "{}" {
+				t.Fatalf("坏参数应降级成 {}: %s", tc.Function.Arguments)
+			}
+		}
+	}
+	if n != 2 {
+		t.Fatalf("tool_calls = %d", n)
 	}
 }

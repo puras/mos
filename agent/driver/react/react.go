@@ -175,6 +175,10 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 			return "", d.abort(ctx, sess, turn, fmt.Errorf("%w: %s", ErrToolsUnsupported, action.ToolCalls[0].Name))
 		}
 
+		// 参数不是合法 JSON 的调用**先钉死**再落库：历史里只允许出现协议能
+		// 表达的事实（见 sanitizeToolArgs）。落库与执行都用改写后的参数。
+		invalidArgs := sanitizeToolArgs(action.ToolCalls)
+
 		// 记录本次决策（作答或附带工具调用的思考），思维链与用量一并落库
 		if err := appendAssistant(sess, turn, action); err != nil {
 			return "", err
@@ -248,8 +252,9 @@ func (d *Driver) Run(ctx context.Context, rt *driver.RunContext, sess *session.S
 		}
 
 		// 执行统一走 execpath 通道（守卫裁决 / 调度 / 回填顺序的全库唯一语义）；
-		// 驱动只负责把结果落成 tool/result 事件。
-		outcomes := execpath.ExecuteBatch(ctx, rt.Tools, action.ToolCalls, execOptions(rt, sess, turn))
+		// 驱动只负责把结果落成 tool/result 事件。参数非法的调用不执行，直接
+		// 换一条失败回执（与合法调用的结果按模型序合并）。
+		outcomes := executeCalls(ctx, rt, sess, turn, action.ToolCalls, invalidArgs)
 		terminated := false
 		for _, oc := range outcomes {
 			content := oc.Content
@@ -407,6 +412,82 @@ func truncatedFinish(finish string) bool {
 		return true
 	}
 	return false
+}
+
+// sanitizeToolArgs 把「参数不是合法 JSON」的调用换成正立的空对象（就地改写
+// calls），并返回 下标 → 原始（坏）参数。
+//
+// 为什么要在这里钉死：上游把输出截断时，finish_reason 仍可能是 tool_use，
+// 而 tool_use 的 input JSON 末尾少一截（实测：少最后一个 `}`）。坏参数一旦
+// 落进会话日志，历史就被污染，而且症状离原因很远——
+//
+//   - openai 协议：上游直接拒收后续每次请求（"arguments must be valid JSON"）；
+//   - anthropic 协议：适配器序列化 assistant 消息时 json.Marshal 失败，于是
+//     **整条消息被丢弃**，它随后的 tool_result 全部悬空，上游报
+//     "tool result's tool id(call_xxx) not found"——一句完全对不上症状的错。
+//
+// 历史里只允许出现协议能表达的事实：坏参数换成 `{}`（合法、可序列化），
+// 原始参数放进失败回执的文字里（模型看得见自己写了什么）。
+func sanitizeToolArgs(calls []llm.ToolCall) map[int]string {
+	var bad map[int]string
+	for i := range calls {
+		if json.Valid([]byte(calls[i].Args)) {
+			continue
+		}
+		if bad == nil {
+			bad = make(map[int]string, len(calls))
+		}
+		bad[i] = calls[i].Args
+		calls[i].Args = "{}"
+	}
+	return bad
+}
+
+// invalidArgsDetail 是「参数不是合法 JSON」回执给模型看的文字。
+//
+// 原始参数一并回传（截到 2000 字节，回执本身还有截断层兜底）：模型据此知道
+// 自己写到了哪里、该怎么重发。与截断输出同一口径——不执行、让模型重来。
+func invalidArgsDetail(name, raw string) string {
+	shown := raw
+	if len(shown) > 2000 {
+		shown = shown[:2000] + "…（已截断）"
+	}
+	return fmt.Sprintf("工具调用 %q 的参数不是合法 JSON（输出可能被网关截断），已拒绝执行。"+
+		"原始参数：%s\n请重新发起这次调用。", name, shown)
+}
+
+// executeCalls 按模型序执行并返回结果：参数非法的调用（invalid 非空）不执行，
+// 直接换一条失败回执；合法的那批照常走统一执行通道。
+//
+// 结果顺序必须与 calls 一致——工具结果按序回填、与 assistant 的 ToolCalls
+// 配对（见包注释的不变量）。所以这里按**下标**合并，而不是按 CallID：模型
+// 给出重复 ID 时，按 ID 归并会把两条结果挤成一条。
+func executeCalls(ctx context.Context, rt *driver.RunContext, sess *session.Session, turn int, calls []llm.ToolCall, invalid map[int]string) []execpath.Outcome {
+	if len(invalid) == 0 {
+		return execpath.ExecuteBatch(ctx, rt.Tools, calls, execOptions(rt, sess, turn))
+	}
+	valid := make([]llm.ToolCall, 0, len(calls))
+	validIdx := make([]int, 0, len(calls))
+	for i, c := range calls {
+		if _, bad := invalid[i]; bad {
+			continue
+		}
+		valid = append(valid, c)
+		validIdx = append(validIdx, i)
+	}
+	out := make([]execpath.Outcome, len(calls))
+	for k, oc := range execpath.ExecuteBatch(ctx, rt.Tools, valid, execOptions(rt, sess, turn)) {
+		out[validIdx[k]] = oc
+	}
+	for i, raw := range invalid {
+		out[i] = execpath.Outcome{
+			Call:    calls[i],
+			Content: invalidArgsDetail(calls[i].Name, raw),
+			IsError: true,
+			Code:    execpath.CodeInvalidArgs,
+		}
+	}
+	return out
 }
 
 // canonicalizeArgs 把参数 JSON 归一化成「键序无关」的形式，供重复检测比较。

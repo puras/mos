@@ -720,3 +720,71 @@ func TestChatStreamUsageStartFillsDeltaGaps(t *testing.T) {
 		t.Fatalf("TotalTokens = %d, want 1173", u.TotalTokens)
 	}
 }
+
+// 历史里有参数不是合法 JSON 的 tool_use（修复前落进日志的存量脏数据）时，
+// 请求体里那条 assistant 消息**不能被丢掉**——丢了它的 tool_result 就悬空，
+// 上游报 "tool result's tool id(...) not found"。参数降级成 `{}`，块本身保留。
+func TestInvalidToolArgsKeepAssistantMessage(t *testing.T) {
+	var gotBody string
+	p, srv := newTestModel(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	})
+	defer srv.Close()
+
+	_, err := p.Chat(context.Background(), &llm.Request{
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: "跑一下"},
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+				{ID: "toolu_1", Name: "read", Args: `{"path":"a.go"}`},
+				{ID: "toolu_2", Name: "shell", Args: `{"command":"ls"`}, // 缺 `}`
+			}},
+			{Role: llm.RoleTool, Content: "内容", ToolCallID: "toolu_1"},
+			{Role: llm.RoleTool, Content: "被拒", ToolCallID: "toolu_2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+
+	var body struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type  string          `json:"type"`
+				ID    string          `json:"id"`
+				Input json.RawMessage `json:"input"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(gotBody), &body); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	var uses, results int
+	var toolUseIDs []string
+	for _, m := range body.Messages {
+		for _, c := range m.Content {
+			switch c.Type {
+			case "tool_use":
+				uses++
+				toolUseIDs = append(toolUseIDs, c.ID)
+				if !json.Valid(c.Input) {
+					t.Fatalf("tool_use input 必须合法: %s=%s", c.ID, c.Input)
+				}
+				if c.ID == "toolu_2" && string(c.Input) != "{}" {
+					t.Fatalf("坏参数应降级成 {}: %s", c.Input)
+				}
+			case "tool_result":
+				results++
+			}
+		}
+	}
+	if uses != 2 {
+		t.Fatalf("tool_use 块丢失（整条 assistant 消息被丢掉？）: %v", toolUseIDs)
+	}
+	if results != 2 {
+		t.Fatalf("tool_result 块 = %d", results)
+	}
+}

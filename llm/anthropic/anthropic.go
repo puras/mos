@@ -283,6 +283,13 @@ func anthropicUserContent(m llm.Message) json.RawMessage {
 
 // anthropicAssistantContent 将统一 assistant 消息展开为 Anthropic content 数组
 // （text 块 + tool_use 块），无内容时返回空。
+//
+// 参数不是合法 JSON 的 tool_use 降级成空对象 `{}`：tool_use 块的 input 必须
+// 能序列化，而**整条 assistant 消息因为一个坏参数被丢掉**是最坏的结果——它
+// 随后的 tool_result 会全部悬空，上游报 "tool result's tool id(...) not found"
+// （实测：网关截断工具参数 → 下一轮请求报这句，且此后每次请求都报同一句）。
+// 本次调用被拒执行由驱动层负责（见 agent/driver/react 的 sanitizeToolArgs）；
+// 这里兜的是**历史里已经存在的脏参数**（修复前落进日志的、或宿主直接构造的）。
 func anthropicAssistantContent(m llm.Message) json.RawMessage {
 	var blocks []pkganthropic.AnthropicContentBlockParam
 	if m.Content != "" {
@@ -292,17 +299,26 @@ func anthropicAssistantContent(m llm.Message) json.RawMessage {
 		})
 	}
 	for _, tc := range m.ToolCalls {
+		input := json.RawMessage(tc.Args)
+		if !json.Valid(input) {
+			input = json.RawMessage("{}")
+		}
 		blocks = append(blocks, pkganthropic.AnthropicToolUseBlockParam{
 			Type:  pkganthropic.AnthropicToolUseBlockTypeToolUse,
 			ID:    tc.ID,
 			Name:  tc.Name,
-			Input: json.RawMessage(tc.Args),
+			Input: input,
 		})
 	}
 	if len(blocks) == 0 {
 		return nil
 	}
-	data, _ := json.Marshal(blocks)
+	// 每个 block 的载荷在上面已校验（input 必是合法 JSON），这里不会再失败；
+	// err 仍然显式判一下，是不让将来的改动退回「吞掉错误、静默丢整条消息」。
+	data, err := json.Marshal(blocks)
+	if err != nil {
+		return nil
+	}
 	return data
 }
 

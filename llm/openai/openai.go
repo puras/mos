@@ -201,6 +201,16 @@ func toOpenAIMessage(m llm.Message) pkgopenai.OpenAIChatCompletionMessageParamUn
 			am.Content = &c
 		}
 		for _, tc := range m.ToolCalls {
+			// arguments 必须是合法 JSON：网关把工具参数截断时（实测末尾少
+			// 一个 `}`），原样回传会让**此后每次请求**都被上游拒收
+			// （"Assistant tool call ... arguments must be valid JSON"）。
+			// 历史里的脏参数降级成空对象——本次调用被拒执行由驱动层负责
+			// （见 agent/driver/react 的 sanitizeToolArgs），这里兜的是已经
+			// 落进日志的存量脏数据。
+			args := tc.Args
+			if !json.Valid([]byte(args)) {
+				args = "{}"
+			}
 			am.ToolCalls = append(am.ToolCalls, &pkgopenai.OpenAIChatCompletionMessageToolCallUnionFlat{
 				Type: "function",
 				Function: &pkgopenai.OpenAIChatCompletionMessageToolCallFunctionParam{
@@ -208,7 +218,7 @@ func toOpenAIMessage(m llm.Message) pkgopenai.OpenAIChatCompletionMessageParamUn
 					Type: "function",
 					Function: pkgopenai.OpenAIChatCompletionMessageToolCallFunction{
 						Name:      tc.Name,
-						Arguments: tc.Args,
+						Arguments: args,
 					},
 				},
 			})
