@@ -45,10 +45,21 @@ type Chat struct {
 	// 为什么要有：推理模型的思考量直接决定单轮时延（实测每轮 5.5s 的
 	// 95% 是思考生成时间），「少想一点」是宿主能给模型的最有效的一档。
 	reasoningEffort string
+	// reasoningEcho 是**思维链回灌口径**（cfg["reasoning_echo"]）：
+	// ""/"all" = 全量回灌（默认，现状）、"last" = 只回灌最近一条、
+	// "none" = 一条不回灌。
+	//
+	// 为什么要有这档：思维链每轮都随请求回灌，越滚越大（现场实测：一次
+	// 会话回灌 468KB ≈ 120k token，每轮约 470，占上下文增长 15%）。
+	// 而**端点是否要求回灌是端点的事**：实测 token.106hz.com 三种口径
+	// 全接受（连带工具调用的历史也接受），而 DeepSeek 官方 API 文档要求
+	// thinking 模式回传思维链——所以这档由宿主按端点选，默认保持全量
+	// （配错了最多是浪费上下文，不会让请求被拒）。
+	reasoningEcho string
 }
 
 // New 根据配置创建 Chat，支持键：api_key / base_url / model / max_tokens /
-// reasoning_effort / http_timeout。
+// reasoning_effort / reasoning_echo / http_timeout。
 // http_timeout 为 Go duration 字符串（如 "60s"、"2m"），设置单次请求超时；
 // 为空时每次请求经 httpx seam 解析客户端（无硬超时，依赖调用方 ctx 取消）。
 // api_key 可空（本地 Ollama 等无鉴权端点）。
@@ -75,12 +86,19 @@ func New(cfg llm.Config) (llm.ChatModel, error) {
 	default:
 		return nil, fmt.Errorf("openai: invalid config \"reasoning_effort\": %q (可用：low / medium / high)", effort)
 	}
+	echo := strings.ToLower(strings.TrimSpace(cfg["reasoning_echo"]))
+	switch echo {
+	case "", "all", "last", "none":
+	default:
+		return nil, fmt.Errorf("openai: invalid config \"reasoning_echo\": %q (可用：all / last / none)", echo)
+	}
 	p := &Chat{
 		apiKey:          cfg["api_key"],
 		baseURL:         baseURL,
 		model:           model,
 		maxTokens:       maxTokens,
 		reasoningEffort: effort,
+		reasoningEcho:   echo,
 	}
 	hc, err := transport.New(transport.Config{
 		Endpoint:    func(bool) string { return p.baseURL + "/chat/completions" },
@@ -115,7 +133,7 @@ func (p *Chat) doChat(ctx context.Context, req *llm.Request, stream bool, emit f
 	if err != nil {
 		return nil, fmt.Errorf("openai: marshal request: %w", err)
 	}
-	body = injectReasoningContent(body, req.Messages)
+	body = injectReasoningContent(body, req.Messages, p.reasoningEcho)
 	resp, err := p.hc.Do(ctx, stream, body)
 	if err != nil {
 		return nil, fmt.Errorf("openai: %w", err)
@@ -287,7 +305,29 @@ func toOpenAIMessage(m llm.Message) pkgopenai.OpenAIChatCompletionMessageParamUn
 // injectReasoningContent 在请求体中为 assistant 消息注入 reasoning_content（DeepSeek/Qwen 扩展）。
 // moproto 请求侧 assistant 消息暂无该字段（响应侧已支持），此处按消息顺序做最小字节级注入，
 // 只重编码 messages 数组，其余字段保留原始字节；待 moproto 支持后可移除。
-func injectReasoningContent(body []byte, messages []llm.Message) []byte {
+//
+// mode 是**回灌口径**（见 Chat.reasoningEcho）：
+//
+//	""/"all"：每条 assistant 都注（现状）；
+//	"last"：只注**最近一条**带思维链的 assistant（链的连续性只需要最近一条）；
+//	"none"：一条都不注。
+func injectReasoningContent(body []byte, messages []llm.Message, mode string) []byte {
+	if mode == "none" {
+		return body
+	}
+	// 「只注最近一条」：先定出那一条的下标，其余 assistant 一律不注。
+	only := -1
+	if mode == "last" {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if messages[i].Role == llm.RoleAssistant && messages[i].ReasoningContent != "" {
+				only = i
+				break
+			}
+		}
+		if only < 0 {
+			return body
+		}
+	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return body
@@ -303,6 +343,9 @@ func injectReasoningContent(body []byte, messages []llm.Message) []byte {
 	changed := false
 	for i, m := range messages {
 		if m.Role != llm.RoleAssistant || m.ReasoningContent == "" || i >= len(msgs) {
+			continue
+		}
+		if only >= 0 && i != only {
 			continue
 		}
 		var obj map[string]json.RawMessage
