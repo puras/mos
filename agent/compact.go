@@ -62,6 +62,18 @@ type CompactorConfig struct {
 	// MaxToolResultChars 是序列化被压缩历史时单条工具结果的截断长度
 	//（默认 2000，PI 的 TOOL_RESULT_MAX_CHARS）：摘要不需要全文。
 	MaxToolResultChars int
+	// MaxSummaryChars 是**摘要正文**的字符上限（<=0 取 DefaultMaxSummaryChars）。
+	//
+	// 为什么必须有上限：迭代压缩把旧摘要作为 previous-summary 传回让模型
+	// 「更新」，而模型的自然倾向是**保留全部旧内容再追加新的**——摘要于是
+	// 一轮轮变大（实测同一会话 16 次压缩：4.9k → 33.5k token）。摘要越大：
+	// ① 每次压缩的生成时间线性变长（4.9k token ≈ 30s，33.5k ≈ 83s）；
+	// ② 压缩后的上下文「地板」抬高（摘要 + 保留段），离触发线更近 → 压缩
+	// 更频繁 → 摘要更大，形成正反馈。
+	//
+	// 上限是**硬约束**：超了先砍清单里最旧的条目，再砍字符（见 limitSummary）。
+	// 提示词里也会写明长度要求（让模型自己收着写），这里是兜底。
+	MaxSummaryChars int
 	// SummaryTimeout 是**摘要调用**自己的超时（0 = DefaultSummaryTimeout
 	//（3m）；**负数 = 不限**，留给自担挂住风险的宿主）。
 	//
@@ -84,6 +96,15 @@ const (
 	DefaultKeepRecentTokens   = 20000
 	DefaultMaxToolResultChars = 2000
 )
+
+// DefaultMaxSummaryChars 是摘要正文的默认字符上限（8000 字符 ≈ 2k token）。
+//
+// 取值理由：摘要要装下的是「目标 / 约束 / 关键决定 / 下一步 / 关键路径」——
+// 2k token 足够；再大只是把被压缩的历史换个形式再存一遍。
+// 现场（mos-web 实测）：不设上限时同一会话的摘要从 4.9k token 一路涨到
+// 33.5k token，单次压缩耗时从 30s 涨到 83s，且压缩后的上下文地板从 35k
+// 抬到 60k（离触发线更近 → 压缩更频繁）。
+const DefaultMaxSummaryChars = 8000
 
 // DefaultContextWindow 是上下文窗口的默认值（128K）：现代模型普遍 ≥128K，
 // 在窗口−预留处触发宁早勿溢出；确切窗口更小的模型必须显式配置，
@@ -109,6 +130,9 @@ func NewLLMCompactor(model llm.ChatModel, cfg CompactorConfig) *LLMCompactor {
 	}
 	if cfg.MaxToolResultChars <= 0 {
 		cfg.MaxToolResultChars = DefaultMaxToolResultChars
+	}
+	if cfg.MaxSummaryChars <= 0 {
+		cfg.MaxSummaryChars = DefaultMaxSummaryChars
 	}
 	if cfg.ContextWindow <= 0 {
 		cfg.ContextWindow = DefaultContextWindow
@@ -211,6 +235,11 @@ func (c *LLMCompactor) Summarize(ctx context.Context, msgs []llm.Message, previo
 		prompt = updateSummarizationPrompt
 	}
 	b.WriteString(prompt)
+	// 长度要求随配置走（上限可调）：写进提示词让模型自己收着写，
+	// limitSummary 只是兜底（硬裁会砍得参差不齐）。
+	if instr := summaryLengthInstruction(c.cfg.MaxSummaryChars); instr != "" {
+		b.WriteString("\n\n" + instr)
+	}
 
 	// 摘要调用自带超时：只包住这一次调用（主对话的流式回答不受影响），
 	// 与宿主显式配置的 http_timeout 相互独立（ctx 超时在内层，先到先算）。
@@ -242,7 +271,13 @@ func (c *LLMCompactor) Summarize(ctx context.Context, msgs []llm.Message, previo
 	if len(resp.Message.ToolCalls) > 0 {
 		return "", llm.Usage{}, fmt.Errorf("compactor: 摘要调用试图调用工具（摘要只能是文本）")
 	}
-	return resp.Message.Content, resp.Usage, nil
+	// 长度上限（兜底）：模型没收住时裁到上限内，并**写明裁过**——
+	// 被裁掉的事实不该被当成「本来就没有」。
+	text, trimmed := limitSummary(resp.Message.Content, c.cfg.MaxSummaryChars)
+	if trimmed {
+		text = strings.TrimRight(text, "\n") + "\n"
+	}
+	return text, resp.Usage, nil
 }
 
 // estimateMessageTokens 估算单条消息的 token（chars/4，PI 的 estimateTokens
@@ -305,9 +340,16 @@ func truncateForSummary(s string, maxChars int) string {
 	return string(r[:maxChars]) + fmt.Sprintf("…[%d chars truncated]", len(r)-maxChars)
 }
 
-// 提示词逐字移植自 PI 的 compaction.ts（SUMMARIZATION_SYSTEM_PROMPT /
+// 提示词移植自 PI 的 compaction.ts（SUMMARIZATION_SYSTEM_PROMPT /
 // SUMMARIZATION_PROMPT / UPDATE_SUMMARIZATION_PROMPT）：结构化清单保证摘要
 // 可吊点检索，"Preserve exact file paths..." 守住细节。
+//
+// **与 PI 的差异（有意为之）**：PI 的 UPDATE 提示词写的是
+// "PRESERVE all existing information from the previous summary"——那是**只增不减**
+// 的指令，迭代压缩时摘要一轮轮变大（实测 4.9k → 33.5k token），进而抬高
+// 压缩后的上下文地板、让压缩更频繁（正反馈）。这里改成「重写、只留仍然
+// 有效的内容」，并给每个清单条目数上限；长度另有硬上限兜底
+// （CompactorConfig.MaxSummaryChars）。
 const summarizationSystemPrompt = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`
@@ -325,58 +367,59 @@ Use this EXACT format:
 
 ## Progress
 ### Done
-- [x] [Completed tasks/changes]
+- [x] [Completed tasks/changes — at most 8 items, keep only the ones that still matter]
 
 ### In Progress
-- [ ] [Current work]
+- [ ] [Current work — at most 6 items]
 
 ### Blocked
 - [Issues preventing progress, if any]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- **[Decision]**: [Brief rationale — at most 10 items]
 
 ## Next Steps
-1. [Ordered list of what should happen next]
+1. [Ordered list of what should happen next — at most 8 items]
 
 ## Critical Context
-- [Any data, examples, or references needed to continue]
+- [Any data, examples, or references needed to continue — at most 10 items]
 - [Or "(none)" if not applicable]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.`
+Keep each section concise. Preserve exact file paths, function names, and error messages. Never exceed the length limit given below.`
 
-const updateSummarizationPrompt = `The messages above are a conversation to summarize, and there is also an existing summary from a previous compaction. Update the existing summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
-- ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
-- UPDATE "Next Steps" based on what was accomplished
+const updateSummarizationPrompt = `The messages above are a conversation to summarize, and there is also an existing summary from a previous compaction. Produce an UPDATED summary that stands on its own — it replaces the previous summary, it does not extend it. RULES:
+- REWRITE, do not append: the result is a fresh summary, never "the previous summary plus new lines"
+- KEEP only what still matters for the work that is left: drop conclusions that have been superseded, and drop details that are already visible in the recent messages
+- ONE fact, ONE place: never repeat the same fact across sections
+- When the previous summary contradicts the new messages, the new messages win
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed, and drop items that are no longer relevant
+- Cap every list: "### Done" at most 8 items, "### In Progress" at most 6, "## Key Decisions" at most 10, "## Next Steps" at most 8, "## Critical Context" at most 10
 - PRESERVE exact file paths, function names, and error messages
-- If something is no longer relevant, you may remove it
 
 Use this EXACT format:
 
 ## Goal
-[Preserve existing goals, add new ones if the task expanded]
+[Keep existing goals, add new ones if the task expanded]
 
 ## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
+- [Keep existing, add new ones discovered]
 
 ## Progress
 ### Done
-- [x] [Include previously done items AND newly completed items]
+- [x] [Most recent completed items only — at most 8]
 
 ### In Progress
-- [ ] [Current work]
+- [ ] [Current work — at most 6]
 
 ### Blocked
 - [Issues preventing progress, if any]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- **[Decision]**: [Brief rationale — at most 10, decisions that still constrain future work]
 
 ## Next Steps
-1. [Ordered list of what should happen next]
+1. [Ordered list of what should happen next — at most 8]
 
 ## Critical Context
-- [Any data, examples, or references needed to continue]
+- [Data, examples, or references needed to continue — at most 10]
 - [Or "(none)" if not applicable]`

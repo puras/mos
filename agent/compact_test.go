@@ -161,8 +161,13 @@ func TestSummarizePromptShape(t *testing.T) {
 	if !strings.Contains(body, "<previous-summary>\n旧摘要\n</previous-summary>") {
 		t.Fatalf("应带 previous-summary:\n%.300s", body)
 	}
-	if !strings.Contains(body, "Update the existing summary") {
+	if !strings.Contains(body, "REWRITE, do not append") {
+		// 迭代路径必须换用更新提示词：它有自己的标志句（那条规则正是为了
+		// 压住摘要一轮轮变大）。
 		t.Fatal("应换用更新提示词")
+	}
+	if strings.Contains(body, "Create a structured context checkpoint summary") {
+		t.Fatal("迭代路径不该再带首轮提示词")
 	}
 	// 旧摘要不再作为对话序列化
 	if strings.Contains(body, "[User]: [历史摘要]") {

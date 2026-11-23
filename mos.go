@@ -203,6 +203,12 @@ type Config struct {
 	ReserveTokens int
 	// KeepRecentTokens 是压缩后保留的近期上下文预算。0 = 默认 20K。
 	KeepRecentTokens int
+	// MaxSummaryChars 是压缩摘要正文的字符上限。0 = 默认 8000（≈2K token）。
+	//
+	// 为什么宿主要能调：迭代压缩的摘要会一轮轮变大（模型倾向「保留全部旧
+	// 内容再追加新的」），摘要越大 → 压缩越贵 → 压缩后的上下文地板越高 →
+	// 压缩越频繁。宿主的工作负载不同，对「摘要能带多少细节」的判断也不同。
+	MaxSummaryChars int
 	// SummaryTimeout 是**压缩摘要调用**自己的超时。0 = 默认 3m；
 	// **负数 = 不限**（宿主自担挂住的风险）。
 	//
@@ -744,6 +750,7 @@ func New(cfg Config) (*Agent, error) {
 			ContextWindow:    cfg.ContextWindow,
 			ReserveTokens:    cfg.ReserveTokens,
 			KeepRecentTokens: cfg.KeepRecentTokens,
+			MaxSummaryChars:  cfg.MaxSummaryChars,
 			SummaryTimeout:   cfg.SummaryTimeout,
 		})
 	}
