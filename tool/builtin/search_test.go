@@ -431,3 +431,23 @@ func TestGrepLimitCountsHitsNotContext(t *testing.T) {
 		t.Fatalf("行数 = %d, want 3-4（2 条命中 + 上下文）", got)
 	}
 }
+
+// ls 也要吃宿主的排除谓词：否则模型照样能 ls 出 .gocache 再逐个 read。
+func TestLsExcludePredicate(t *testing.T) {
+	root, fsys := jail(t)
+	mustWrite(t, filepath.Join(root, "ok.txt"), "x")
+	mustWrite(t, filepath.Join(root, ".gocache", "old.go"), "x")
+
+	ls := NewLs(fsys)
+	ls.Exclude = func(p string) bool {
+		return strings.Contains(p, ".gocache") || strings.HasPrefix(filepath.Base(p), ".")
+	}
+	out, err := ls.Execute(context.Background(), []byte(`{}`))
+	if err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+	entries := out.(map[string]any)["entries"].([]map[string]any)
+	if len(entries) != 1 || entries[0]["name"] != "ok.txt" {
+		t.Fatalf("被排除的条目不该出现在 ls 结果里: %v", entries)
+	}
+}

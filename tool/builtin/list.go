@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/puras/mos/filesystem"
 	"github.com/puras/mos/tool"
@@ -22,6 +23,12 @@ import (
 //   - 目录项带 type=dir，模型据此决定要不要进去看。
 type Ls struct {
 	FS filesystem.FileSystem
+	// Exclude 是**宿主策略**的排除谓词：返回 true 的条目不出现在结果里。
+	//
+	// 与 Grep.Exclude / Glob.Exclude 同一个谓词、同一套语义：宿主把「本地产物 /
+	// 缓存」排除在搜索之外时，ls 也得跟着排——否则模型照样能 ls 出来再逐个
+	// read（实测就是这么从 .gocache 里读到旧版依赖副本的）。nil = 不排除。
+	Exclude func(path string) bool
 }
 
 // NewLs 构造目录列举工具。
@@ -75,6 +82,9 @@ func (l *Ls) Execute(ctx context.Context, args json.RawMessage) (any, error) {
 			truncated = true
 			break
 		}
+		if l.excluded(filepath.Join(res.TargetKey, de.Name())) {
+			continue
+		}
 		kind := "file"
 		var size int64
 		switch {
@@ -99,6 +109,11 @@ func (l *Ls) Execute(ctx context.Context, args json.RawMessage) (any, error) {
 		"count":     len(entries),
 		"truncated": truncated,
 	}, nil
+}
+
+// excluded 报告条目是否被宿主策略排除（Exclude 为 nil 时一律不排除）。
+func (l *Ls) excluded(path string) bool {
+	return l != nil && l.Exclude != nil && l.Exclude(path)
 }
 
 // Option 是工具集装配的可选配置（当前只有排除谓词）。
@@ -147,7 +162,9 @@ func SearchTools(fsys filesystem.FileSystem, opts ...Option) []tool.Tool {
 	o := newOptions(opts)
 	grep := NewGrep(fsys)
 	glob := NewGlob(fsys)
+	ls := NewLs(fsys)
 	grep.Exclude = o.exclude
 	glob.Exclude = o.exclude
-	return []tool.Tool{grep, glob, NewLs(fsys)}
+	ls.Exclude = o.exclude
+	return []tool.Tool{grep, glob, ls}
 }
